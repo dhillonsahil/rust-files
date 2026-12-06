@@ -1,8 +1,8 @@
 use chrono::{DateTime, Utc};
 use files_core::{
-    AceInfo, BackdropMaterial, CloudDriveInfo, ConflictResolution, DriveInfo, DriveKind,
-    FileAttributesFlags, FileEntry, GitItemInfo, ItemKind, LibraryInfo, PinnedFolder,
-    SignatureInfo, WslDistroInfo,
+    AceInfo, BackdropMaterial, CloudDriveInfo, CloudSyncStatus, ConflictResolution, DriveInfo,
+    DriveKind, FileAttributesFlags, FileEntry, GitItemInfo, ItemKind, LibraryInfo,
+    ParsedSearchQuery, PinnedFolder, SignatureInfo, WslDistroInfo,
 };
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{HashMap, HashSet};
@@ -201,6 +201,7 @@ pub fn default_quick_access_folders() -> Vec<PinnedFolder> {
         out.push(PinnedFolder {
             name: "Home Dir".into(),
             path: hp.clone(),
+            icon_hint: Some("home".into()),
         });
     }
     for name in ["Desktop", "Downloads", "Documents", "Pictures", "Music", "Videos"] {
@@ -209,6 +210,7 @@ pub fn default_quick_access_folders() -> Vec<PinnedFolder> {
             out.push(PinnedFolder {
                 name: name.into(),
                 path: p,
+                icon_hint: None,
             });
         }
     }
@@ -243,10 +245,10 @@ pub fn list_recent_files(limit: usize) -> Vec<PathBuf> {
     out
 }
 
-pub fn query_recycle_bin_stats() -> (usize, u64) {
+pub fn query_recycle_bin_stats() -> (u64, u64) {
     match trash::os_limited::list() {
         Ok(items) => {
-            let cnt = items.len();
+            let cnt = items.len() as u64;
             let sz: u64 = items.iter().map(|it| fs::metadata(&it.id).map(|m| m.len()).unwrap_or(0)).sum();
             (cnt, sz)
         }
@@ -297,26 +299,30 @@ pub fn enumerate_directory(
             .into_iter()
             .map(|it| {
                 let name_str = it.name.to_string_lossy().to_string();
+                let ext = Path::new(&name_str)
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_string())
+                    .unwrap_or_default();
                 FileEntry {
-                    path: PathBuf::from(&it.id),
-                    extension: Path::new(&name_str)
-                        .extension()
-                        .map(|e| e.to_string_lossy().to_string())
-                        .unwrap_or_default(),
                     name: name_str,
+                    path: PathBuf::from(&it.id),
                     kind: ItemKind::File,
-                type_name: "Trashed Item".into(),
-                size_bytes: fs::metadata(&it.id).ok().map(|m| m.len()),
-                created: None,
-                modified: None,
-                accessed: None,
-                attributes: FileAttributesFlags::default(),
-                tags: Vec::new(),
-                git: GitItemInfo::default(),
-                is_archive: false,
-                original_folder: it.original_parent.to_string_lossy().to_string(),
-                deleted_at: DateTime::from_timestamp(it.time_deleted, 0),
-                recycle_info_path: None,
+                    extension: ext,
+                    type_name: "Trashed Item".into(),
+                    size_bytes: fs::metadata(&it.id).ok().map(|m| m.len()),
+                    folder_item_count: None,
+                    modified: None,
+                    created: None,
+                    deleted_at: DateTime::from_timestamp(it.time_deleted, 0),
+                    original_folder: Some(it.original_parent.to_string_lossy().to_string()),
+                    attributes: FileAttributesFlags::default(),
+                    tags: Vec::new(),
+                    git: GitItemInfo::default(),
+                    sync_status: CloudSyncStatus::Unknown,
+                    shortcut_target: None,
+                    is_archive: false,
+                    icon_key: String::new(),
+                }
             })
             .collect());
     }
@@ -394,18 +400,22 @@ pub fn stat_single_path(path: &Path) -> Option<FileEntry> {
     };
     let modified = real_meta.modified().ok().map(DateTime::<Utc>::from);
     let created = real_meta.created().ok().map(DateTime::<Utc>::from);
-    let accessed = real_meta.accessed().ok().map(DateTime::<Utc>::from);
+    let is_archive = files_core::is_archive_extension(&ext);
+    let icon_key = ext.to_ascii_lowercase();
+    let shortcut_target = if is_symlink { fs::read_link(path).ok() } else { None };
 
     Some(FileEntry {
-        path: path.to_path_buf(),
         name,
-        extension: ext.clone(),
+        path: path.to_path_buf(),
         kind,
+        extension: ext,
         type_name,
         size_bytes: if is_dir { None } else { Some(real_meta.len()) },
-        created,
+        folder_item_count: None,
         modified,
-        accessed,
+        created,
+        deleted_at: None,
+        original_folder: None,
         attributes: FileAttributesFlags {
             hidden,
             system: false,
@@ -414,14 +424,75 @@ pub fn stat_single_path(path: &Path) -> Option<FileEntry> {
             compressed: false,
             encrypted: false,
             reparse_point: is_symlink,
+            offline: false,
         },
         tags: Vec::new(),
         git: GitItemInfo::default(),
-        is_archive: files_core::is_archive_extension(&ext),
-        original_folder: String::new(),
-        deleted_at: None,
-        recycle_info_path: None,
+        sync_status: CloudSyncStatus::Unknown,
+        shortcut_target,
+        is_archive,
+        icon_key,
     })
+}
+
+pub fn build_tags_lookup(tagged_files_index: &HashMap<String, Vec<String>>) -> HashMap<String, Vec<String>> {
+    let mut by_path: HashMap<String, Vec<String>> = HashMap::new();
+    for (tag_uid, paths) in tagged_files_index {
+        for p in paths {
+            by_path
+                .entry(p.clone())
+                .or_default()
+                .push(tag_uid.clone());
+        }
+    }
+    by_path
+}
+
+pub fn search_directory_stream(
+    root: &Path,
+    query: &ParsedSearchQuery,
+    tag_names_lookup: &HashMap<String, String>,
+    tags_by_path: &HashMap<String, Vec<String>>,
+    show_hidden: bool,
+    cancel: &AtomicBool,
+    tx: &Sender<Vec<FileEntry>>,
+) {
+    let mut stack = vec![root.to_path_buf()];
+    let mut batch = Vec::with_capacity(64);
+
+    while let Some(dir) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let Ok(entries) = enumerate_directory(&dir, show_hidden, false, true, tags_by_path) else {
+            continue;
+        };
+        for entry in entries {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            if entry.is_dir() && !entry.attributes.reparse_point {
+                stack.push(entry.path.clone());
+            }
+            let tag_names: Vec<String> = entry
+                .tags
+                .iter()
+                .filter_map(|id| tag_names_lookup.get(id).cloned())
+                .collect();
+            if query.matches(&entry, &tag_names) {
+                batch.push(entry);
+                if batch.len() >= 64 {
+                    if tx.send(std::mem::take(&mut batch)).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    if !batch.is_empty() {
+        let _ = tx.send(batch);
+    }
 }
 
 pub fn calculate_folder_size(dir: &Path, cancel: &AtomicBool) -> (u64, usize, usize) {
@@ -642,7 +713,13 @@ pub fn create_new_file(parent: &Path, name: &str) -> io::Result<PathBuf> {
     Ok(target)
 }
 
-pub fn create_shortcut(shortcut_path: &Path, target: &Path, _args: &str) -> Result<(), String> {
+pub fn create_shortcut(
+    shortcut_path: &Path,
+    target: &Path,
+    _args: &str,
+    _working_dir: &str,
+    _description: &str,
+) -> Result<(), String> {
     std::os::unix::fs::symlink(target, shortcut_path).map_err(|e| e.to_string())
 }
 
@@ -720,6 +797,12 @@ pub fn verify_authenticode_signature(_path: &Path) -> SignatureInfo {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ClipboardFiles {
+    pub paths: Vec<PathBuf>,
+    pub is_move: bool,
+}
+
 static CUT_PATHS: Mutex<Option<(Vec<PathBuf>, bool)>> = Mutex::new(None);
 
 pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
@@ -736,11 +819,14 @@ pub fn copy_files_to_clipboard(paths: &[PathBuf], is_cut: bool) -> Result<(), St
     Ok(())
 }
 
-pub fn read_files_from_clipboard() -> Option<(Vec<PathBuf>, bool)> {
+pub fn read_files_from_clipboard() -> Option<ClipboardFiles> {
     if let Ok(g) = CUT_PATHS.lock() {
         if let Some((ps, cut)) = g.as_ref() {
             if !ps.is_empty() {
-                return Some((ps.clone(), *cut));
+                return Some(ClipboardFiles {
+                    paths: ps.clone(),
+                    is_move: *cut,
+                });
             }
         }
     }

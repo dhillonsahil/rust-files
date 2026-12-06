@@ -178,6 +178,7 @@ export interface AppSettings {
     show_file_tags_section: boolean;
     date_time_format: DateTimeFormat;
     pinned_folders: PinnedFolder[];
+    unpinned_default_paths?: string[];
     path_history: string[];
     last_session_tabs: string[];
     last_session_selected_tab: number;
@@ -440,12 +441,15 @@ export interface BulkRenamePreview {
 
 export type PreviewPayload =
   | { kind: 'none' }
-  | { kind: 'folder'; files: number; dirs: number; total_bytes: number }
+  | { kind: 'folder'; files: number; dirs: number; total_bytes: number; top_items: string[] }
   | { kind: 'image'; width: number; height: number; data_url: string }
-  | { kind: 'text'; content: string; line_count: number }
-  | { kind: 'archive'; entries: ArchiveEntryInfo[] }
+  | { kind: 'video'; url: string; ext: string; size: number }
+  | { kind: 'audio'; url: string; ext: string; size: number }
+  | { kind: 'pdf'; url: string; size: number }
+  | { kind: 'text'; content: string; line_count: number; ext: string; truncated: boolean }
+  | { kind: 'archive'; entries: ArchiveEntryInfo[]; total_count: number }
   | { kind: 'shortcut'; target: string | null }
-  | { kind: 'binary'; size: number };
+  | { kind: 'binary'; size: number; hex_preview: string; ascii_preview: string; ext: string };
 
 export interface PropertiesPayload {
   entry: FileEntry;
@@ -456,8 +460,17 @@ export interface PropertiesPayload {
   streams: [string, number][];
 }
 
+export function tauriProtocolUrl(scheme: string, query: string): string {
+  const isWin = typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent);
+  return isWin ? `http://${scheme}.localhost/?${query}` : `${scheme}://localhost/?${query}`;
+}
+
 export function shellThumbUrl(path: string, size: number, isDir: boolean): string {
-  return `http://shellthumb.localhost/?path=${encodeURIComponent(path)}&size=${size}&dir=${isDir ? 1 : 0}`;
+  return tauriProtocolUrl('shellthumb', `path=${encodeURIComponent(path)}&size=${size}&dir=${isDir ? 1 : 0}`);
+}
+
+export function fileMediaUrl(path: string): string {
+  return tauriProtocolUrl('filemedia', `path=${encodeURIComponent(path)}`);
 }
 
 export function isDirEntry(e: FileEntry): boolean {

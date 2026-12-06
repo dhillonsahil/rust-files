@@ -3,10 +3,10 @@ import { listen } from '@tauri-apps/api/event';
 import { X } from 'lucide-react';
 import { api, win } from './api';
 import { ActionToolbar } from './components/ActionToolbar';
-import { ContextMenu, ContextMenuState } from './components/ContextMenu';
+import { ContextMenu, ContextMenuState, HomeContextMenu } from './components/ContextMenu';
 import { ActiveModal, Dialogs } from './components/Dialogs';
 import { FileViews } from './components/FileViews';
-import { HomePage } from './components/HomePage';
+import { HomeCtxTarget, HomePage } from './components/HomePage';
 import { InfoPane } from './components/InfoPane';
 import { Omnibar } from './components/Omnibar';
 import { SettingsView } from './components/SettingsView';
@@ -38,6 +38,7 @@ import {
   ViewSizePreset,
   WslDistroInfo,
   fromSavedLocation,
+  formatSize,
   isArchiveExt,
   isDirEntry,
   locationAddress,
@@ -143,6 +144,7 @@ export const App: React.FC = () => {
   const [isMaximized, setIsMaximized] = useState(false);
   const [modal, setModal] = useState<ActiveModal | null>(null);
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
+  const [homeCtx, setHomeCtx] = useState<HomeCtxTarget | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [focusPathNonce, setFocusPathNonce] = useState(0);
   const [focusSearchNonce, setFocusSearchNonce] = useState(0);
@@ -159,6 +161,8 @@ export const App: React.FC = () => {
   shelfItemsRef.current = shelfItems;
   const showShelfPaneRef = useRef(showShelfPane);
   showShelfPaneRef.current = showShelfPane;
+  const quickAccessRef = useRef(quickAccess);
+  quickAccessRef.current = quickAccess;
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -432,6 +436,15 @@ export const App: React.FC = () => {
       if (s) api.saveSession(s);
     };
     window.addEventListener('beforeunload', onUnload);
+    const onGlobalCtx = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isTextInput = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
+      const hasSel = !!(window.getSelection()?.toString() && target?.closest('.selectable'));
+      if (!isTextInput && !hasSel) {
+        e.preventDefault();
+      }
+    };
+    window.addEventListener('contextmenu', onGlobalCtx);
 
     return () => {
       disposed = true;
@@ -440,6 +453,7 @@ export const App: React.FC = () => {
       unlistenFs.then((f) => f());
       clearInterval(timer);
       window.removeEventListener('beforeunload', onUnload);
+      window.removeEventListener('contextmenu', onGlobalCtx);
     };
   }, [loadPaneLocation, serializeSession, syncTheme]);
 
@@ -603,6 +617,43 @@ export const App: React.FC = () => {
     api.saveSettings(next);
     syncTheme(next);
   }, [syncTheme]);
+
+  const isPinnedPath = useCallback((path: string) => {
+    const s = settingsRef.current;
+    if (!s) return false;
+    const low = path.toLowerCase();
+    const isDefault = quickAccessRef.current.some((q) => q.path.toLowerCase() === low);
+    const unpinned = (s.general.unpinned_default_paths ?? []).some((p) => p.toLowerCase() === low);
+    if (isDefault && !unpinned) return true;
+    return s.general.pinned_folders.some((p) => p.path.toLowerCase() === low);
+  }, []);
+
+  const togglePinPath = useCallback((path: string, customName?: string) => {
+    const s = settingsRef.current;
+    if (!s) return;
+    const low = path.toLowerCase();
+    const isDefault = quickAccessRef.current.some((q) => q.path.toLowerCase() === low);
+    const unpinned = [...(s.general.unpinned_default_paths ?? [])];
+    const pinned = [...s.general.pinned_folders];
+    const currentlyPinned = isPinnedPath(path);
+
+    if (currentlyPinned) {
+      if (isDefault && !unpinned.some((p) => p.toLowerCase() === low)) {
+        unpinned.push(path);
+      }
+      const nextPinned = pinned.filter((p) => p.path.toLowerCase() !== low);
+      updateSettings({ ...s, general: { ...s.general, pinned_folders: nextPinned, unpinned_default_paths: unpinned } });
+      showToast('Unpinned from Quick Access & Sidebar');
+    } else {
+      const nextUnpinned = unpinned.filter((p) => p.toLowerCase() !== low);
+      if (!isDefault && !pinned.some((p) => p.path.toLowerCase() === low)) {
+        const cleanName = customName || path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || path;
+        pinned.push({ name: cleanName, path, icon_hint: null });
+      }
+      updateSettings({ ...s, general: { ...s.general, pinned_folders: pinned, unpinned_default_paths: nextUnpinned } });
+      showToast('Pinned to Quick Access & Sidebar');
+    }
+  }, [isPinnedPath, showToast, updateSettings]);
 
   // Unified command executor (works across Toolbar, Context Menus, Command Palette & Keyboard Shortcuts!)
   const executeCommand = useCallback(async (cmd: string, targetDirOverride?: string) => {
@@ -854,15 +905,8 @@ export const App: React.FC = () => {
       case 'PinToSidebar': {
         const dirs = selEntries.filter(isDirEntry).map((e) => e.path);
         const toPin = dirs.length > 0 ? dirs : dirTarget ? [dirTarget] : [];
-        if (toPin.length > 0) {
-          const nextPinned = [...s.general.pinned_folders];
-          for (const d of toPin) {
-            if (!nextPinned.some((x) => x.path.toLowerCase() === d.toLowerCase())) {
-              nextPinned.push({ name: d.split(/[\\/]/).pop() || d, path: d, icon_hint: null });
-            }
-          }
-          updateSettings({ ...s, general: { ...s.general, pinned_folders: nextPinned } });
-          showToast('Pinned to Sidebar');
+        for (const d of toPin) {
+          togglePinPath(d);
         }
         break;
       }
@@ -930,7 +974,7 @@ export const App: React.FC = () => {
       case 'LayoutColumns': setActiveLayout('Columns'); break;
       case 'LayoutGallery': setActiveLayout('Gallery'); break;
     }
-  }, [closedTabs, isFullscreen, loadPaneLocation, navigateTo, openEntry, openNewTab, performTransfer, refreshActivePane, showToast, tabs.length, updateActivePane, updateSettings]);
+  }, [closedTabs, isFullscreen, loadPaneLocation, navigateTo, openEntry, openNewTab, performTransfer, refreshActivePane, showToast, tabs.length, togglePinPath, updateActivePane, updateSettings]);
 
   const setActiveLayout = useCallback((mode: LayoutMode) => {
     const s = settingsRef.current;
@@ -966,6 +1010,7 @@ export const App: React.FC = () => {
 
       if (e.key === 'Escape') {
         if (ctxMenu) { setCtxMenu(null); return; }
+        if (homeCtx) { setHomeCtx(null); return; }
         if (modal) { setModal(null); return; }
         if (!inInput) { executeCommand('ClearSelection'); return; }
       }
@@ -1043,7 +1088,7 @@ export const App: React.FC = () => {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [ctxMenu, executeCommand, modal, setActiveLayout, updateActivePane]);
+  }, [ctxMenu, executeCommand, homeCtx, modal, setActiveLayout, updateActivePane]);
 
   const activeTask = useMemo(() => statusCards.find((c) => c.status === 'InProgress') ?? null, [statusCards]);
 
@@ -1073,7 +1118,7 @@ export const App: React.FC = () => {
   const selectedEntryForInfo = activeSearchable.find((e) => e.path === activePane.selected[0]) ?? null;
 
   return (
-    <div className="app-shell" onClick={() => setCtxMenu(null)}>
+    <div className="app-shell" onClick={() => { setCtxMenu(null); setHomeCtx(null); }}>
       <TitleBar
         tabs={tabs}
         activeTabIdx={activeTabIdx}
@@ -1166,16 +1211,7 @@ export const App: React.FC = () => {
           libraries={libraries}
           recycleBinCount={recycleBinCount}
           onNavigate={(loc) => navigateTo(loc)}
-          onOpenNewTab={openNewTab}
-          onUnpinFolder={(path) => {
-            updateSettings({
-              ...settings,
-              general: {
-                ...settings.general,
-                pinned_folders: settings.general.pinned_folders.filter((p) => p.path !== path),
-              },
-            });
-          }}
+          onSidebarContextMenu={setHomeCtx}
           onResizeWidth={(w, commit) => {
             const next = { ...settings, appearance: { ...settings.appearance, sidebar_width: w } };
             setSettings(next);
@@ -1186,7 +1222,6 @@ export const App: React.FC = () => {
             updateSettings({ ...settings, appearance: { ...settings.appearance, sidebar_mode: nextMode, is_sidebar_open: true } });
           }}
           onDropFilesIntoPath={(srcs, dst, mv) => performTransfer(srcs, dst, mv)}
-          onToast={showToast}
         />
 
         <div className="center-col">
@@ -1245,8 +1280,11 @@ export const App: React.FC = () => {
                       quickAccess={quickAccess}
                       drives={drives}
                       recentFiles={recentFiles}
+                      isPinnedPath={isPinnedPath}
                       onNavigate={(loc) => navigateTo(loc, pIdx)}
                       onOpenFile={(fp) => api.openItem(fp)}
+                      onHomeContextMenu={setHomeCtx}
+                      onDropFilesIntoPath={(srcs, dst, mv) => performTransfer(srcs, dst, mv)}
                     />
                   ) : p.location.type === 'Settings' ? (
                     <SettingsView
@@ -1394,6 +1432,10 @@ export const App: React.FC = () => {
         activeTask={activeTask}
         onSetLayout={setActiveLayout}
         onOpenStatusCenter={() => setShowStatusCenter((v) => !v)}
+        onCancelTask={(id) => {
+          api.cancelTask(id);
+          showToast('Cancelling task...');
+        }}
       />
 
       {ctxMenu && (
@@ -1403,6 +1445,7 @@ export const App: React.FC = () => {
           settings={settings}
           curLayout={activePane.pref.layout}
           curSort={activePane.pref.sort_option}
+          isPinnedPath={isPinnedPath}
           onClose={() => setCtxMenu(null)}
           onCommand={(cmd, dir) => executeCommand(cmd, dir)}
           onToggleTag={async (uid) => {
@@ -1420,8 +1463,32 @@ export const App: React.FC = () => {
         />
       )}
 
+      {homeCtx && (
+        <HomeContextMenu
+          target={homeCtx}
+          isPinnedPath={isPinnedPath}
+          onClose={() => setHomeCtx(null)}
+          onNavigate={(loc) => navigateTo(loc)}
+          onOpenNewTab={(loc) => openNewTab(loc)}
+          onOpenOtherPane={(folderPath) => {
+            const other: 0 | 1 = activeTab.activePane === 0 ? 1 : 0;
+            setTabs((prev) => prev.map((tb, i) => (i === activeTabIdx ? { ...tb, dualPane: true } : tb)));
+            navigateTo({ type: 'Folder', path: folderPath }, other);
+          }}
+          onTogglePin={togglePinPath}
+          onInspectProperties={(p) => setModal({ kind: 'properties', path: p })}
+          onRefreshHome={() => {
+            api.refreshCatalogs().then((cat: Record<string, unknown>) => {
+              if (Array.isArray(cat.drives)) setDrives(cat.drives as DriveInfo[]);
+              if (typeof cat.recycleBinCount === 'number') setRecycleBinCount(cat.recycleBinCount);
+            });
+          }}
+          onToast={showToast}
+        />
+      )}
+
       {showStatusCenter && (
-        <div className="fluent-menu" style={{ top: 84, right: 14, width: 345, padding: 14 }} onClick={(e) => e.stopPropagation()}>
+        <div className="fluent-menu" style={{ top: 84, right: 14, width: 355, padding: 14 }} onClick={(e) => e.stopPropagation()}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
             <b style={{ fontSize: 15 }}>Status Center</b>
             <div style={{ display: 'flex', gap: 6 }}>
@@ -1430,14 +1497,39 @@ export const App: React.FC = () => {
             </div>
           </div>
           <div className="menu-divider" />
-          <div style={{ maxHeight: 300, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6, marginTop: 8 }}>
+          <div style={{ maxHeight: 320, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 }}>
             {statusCards.length === 0 ? <div style={{ color: 'var(--text-tertiary)' }}>No active or recent operations</div> : statusCards.map((c) => (
-              <div key={c.taskId} style={{ padding: 10, borderRadius: 6, border: '1px solid var(--border)', background: 'var(--toolbar-bg)' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12.5 }}>
+              <div key={c.taskId} style={{ padding: 10, borderRadius: 6, border: '1px solid var(--border)', background: 'var(--toolbar-bg)', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12.5, gap: 8 }}>
                   <b>{c.title}</b>
-                  <span style={{ color: c.status === 'Success' ? 'var(--success)' : c.status === 'Failed' ? 'var(--danger)' : 'var(--accent)' }}>{c.status}</span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <span style={{ color: c.status === 'Success' ? 'var(--success)' : c.status === 'Failed' || c.status === 'Cancelled' ? 'var(--danger)' : 'var(--accent)' }}>{c.status}</span>
+                    {c.status === 'InProgress' && (
+                      <button
+                        className="btn-secondary"
+                        style={{ height: 22, minWidth: 54, padding: '0 8px', fontSize: 11.5, color: 'var(--danger)', borderColor: 'var(--danger)' }}
+                        onClick={() => {
+                          api.cancelTask(c.taskId);
+                          showToast('Cancelling task...');
+                        }}
+                      >
+                        Cancel
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', wordBreak: 'break-all' }}>{c.subtitle}</div>
+                {c.status === 'InProgress' && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <div className="drive-bar-track" style={{ flex: 1, margin: 0 }}>
+                      <div className="drive-bar-fill" style={{ width: `${Math.round(c.progress * 100)}%` }} />
+                    </div>
+                    <span style={{ fontSize: 11, color: 'var(--text-tertiary)', flexShrink: 0 }}>
+                      {Math.round(c.progress * 100)}%{c.speedBps > 0 ? ` · ${formatSize(c.speedBps, settings.folders.size_unit_format)}/s` : ''}
+                    </span>
+                  </div>
+                )}
+                {c.error && <div style={{ fontSize: 11.5, color: 'var(--danger)' }}>{c.error}</div>}
               </div>
             ))}
           </div>

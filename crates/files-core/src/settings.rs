@@ -71,6 +71,7 @@ pub struct GeneralSettings {
     pub show_wsl_section: bool,
     pub show_file_tags_section: bool,
     pub pinned_folders: Vec<PinnedFolder>,
+    pub unpinned_default_paths: Vec<String>,
 }
 
 impl Default for GeneralSettings {
@@ -106,6 +107,7 @@ impl Default for GeneralSettings {
             show_wsl_section: true,
             show_file_tags_section: true,
             pinned_folders: Vec::new(),
+            unpinned_default_paths: Vec::new(),
         }
     }
 }

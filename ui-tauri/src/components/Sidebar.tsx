@@ -11,7 +11,7 @@ import {
   Terminal,
   Trash2,
 } from 'lucide-react';
-import { api } from '../api';
+import { clearDragPaths, extractDragPaths, hasActiveDrag } from '../drag';
 import {
   AppSettings,
   CloudDriveInfo,
@@ -22,6 +22,7 @@ import {
   WslDistroInfo,
   formatSize,
 } from '../types';
+import type { HomeCtxTarget } from './HomePage';
 import { ShellIcon, WinHomeSvg } from './ShellIcon';
 
 interface Props {
@@ -34,12 +35,10 @@ interface Props {
   libraries: LibraryInfo[];
   recycleBinCount: number;
   onNavigate: (loc: PaneLocation) => void;
-  onOpenNewTab: (loc: PaneLocation) => void;
-  onUnpinFolder: (path: string) => void;
+  onSidebarContextMenu: (target: HomeCtxTarget) => void;
   onResizeWidth: (w: number, commit: boolean) => void;
   onToggleCompact: () => void;
   onDropFilesIntoPath: (sources: string[], dest: string, isMove: boolean) => void;
-  onToast: (msg: string) => void;
 }
 
 export const Sidebar: React.FC<Props> = ({
@@ -52,21 +51,25 @@ export const Sidebar: React.FC<Props> = ({
   libraries,
   recycleBinCount,
   onNavigate,
-  onOpenNewTab,
-  onUnpinFolder,
+  onSidebarContextMenu,
   onResizeWidth,
   onToggleCompact,
   onDropFilesIntoPath,
-  onToast,
 }) => {
   const [openSec, setOpenSec] = useState({ pinned: true, libs: false, drives: true, cloud: true, wsl: true, tags: true });
   const [draggingSplit, setDraggingSplit] = useState(false);
   const [dropHover, setDropHover] = useState<string | null>(null);
-  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; kind: 'pin' | 'drive'; path: string; name: string; removable?: boolean } | null>(null);
 
   if (!settings.appearance.is_sidebar_open || settings.appearance.sidebar_mode === 'Hidden') {
     return null;
   }
+
+  const unpinned = new Set((settings.general.unpinned_default_paths ?? []).map((p) => p.toLowerCase()));
+  const visibleDefaults = quickAccess.filter((q) => !unpinned.has(q.path.toLowerCase()));
+  const customPins = settings.general.pinned_folders.filter(
+    (p) => !visibleDefaults.some((d) => d.path.toLowerCase() === p.path.toLowerCase())
+  );
+  const allPinned = [...visibleDefaults, ...customPins];
 
   const isLocActive = (loc: PaneLocation) => {
     if (curLocation.type !== loc.type) return false;
@@ -92,7 +95,7 @@ export const Sidebar: React.FC<Props> = ({
         <button className={`icon-btn ${isLocActive({ type: 'RecycleBin' }) ? 'active' : ''}`} title="Recycle Bin" onClick={() => onNavigate({ type: 'RecycleBin' })}>
           <Trash2 size={15} />
         </button>
-        {quickAccess.map((qa) => (
+        {allPinned.map((qa) => (
           <button key={qa.path} className="icon-btn" title={qa.name} onClick={() => onNavigate({ type: 'Folder', path: qa.path })}>
             <ShellIcon path={qa.path} size={17} isDir />
           </button>
@@ -133,7 +136,7 @@ export const Sidebar: React.FC<Props> = ({
 
   return (
     <>
-      <div className="sidebar" style={{ width: Math.min(420, Math.max(165, settings.appearance.sidebar_width)) }} onClick={() => setCtxMenu(null)}>
+      <div className="sidebar" style={{ width: Math.min(420, Math.max(165, settings.appearance.sidebar_width)) }}>
         <div className="sidebar-scroll">
           <button
             className={`sidebar-row ${isLocActive({ type: 'Home' }) ? 'active' : ''}`}
@@ -152,7 +155,7 @@ export const Sidebar: React.FC<Props> = ({
               </button>
               {openSec.pinned && (
                 <div>
-                  {quickAccess.map((qa) => {
+                  {allPinned.map((qa) => {
                     const loc: PaneLocation = { type: 'Folder', path: qa.path };
                     return (
                       <button
@@ -160,43 +163,29 @@ export const Sidebar: React.FC<Props> = ({
                         className={`sidebar-row ${isLocActive(loc) ? 'active' : ''} ${dropHover === qa.path ? 'drop-target' : ''}`}
                         style={{ paddingLeft: 20 }}
                         onClick={() => onNavigate(loc)}
-                        onDragOver={(e) => { e.preventDefault(); setDropHover(qa.path); }}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          onSidebarContextMenu({ kind: 'qa', path: qa.path, name: qa.name, x: e.clientX, y: e.clientY });
+                        }}
+                        onDragOver={(e) => {
+                          if (hasActiveDrag(e)) {
+                            e.preventDefault();
+                            setDropHover(qa.path);
+                          }
+                        }}
                         onDragLeave={() => setDropHover(null)}
                         onDrop={(e) => {
                           e.preventDefault();
+                          e.stopPropagation();
                           setDropHover(null);
-                          const raw = e.dataTransfer.getData('application/x-rustfiles-paths');
-                          if (raw) onDropFilesIntoPath(JSON.parse(raw), qa.path, !e.ctrlKey);
+                          const srcs = extractDragPaths(e);
+                          clearDragPaths();
+                          if (srcs.length) onDropFilesIntoPath(srcs, qa.path, !e.ctrlKey);
                         }}
                       >
                         <ShellIcon path={qa.path} size={16} isDir />
                         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{qa.name}</span>
-                      </button>
-                    );
-                  })}
-                  {settings.general.pinned_folders.map((pf) => {
-                    const loc: PaneLocation = { type: 'Folder', path: pf.path };
-                    return (
-                      <button
-                        key={pf.path}
-                        className={`sidebar-row ${isLocActive(loc) ? 'active' : ''} ${dropHover === pf.path ? 'drop-target' : ''}`}
-                        style={{ paddingLeft: 20 }}
-                        onClick={() => onNavigate(loc)}
-                        onContextMenu={(e) => {
-                          e.preventDefault();
-                          setCtxMenu({ x: e.clientX, y: e.clientY, kind: 'pin', path: pf.path, name: pf.name });
-                        }}
-                        onDragOver={(e) => { e.preventDefault(); setDropHover(pf.path); }}
-                        onDragLeave={() => setDropHover(null)}
-                        onDrop={(e) => {
-                          e.preventDefault();
-                          setDropHover(null);
-                          const raw = e.dataTransfer.getData('application/x-rustfiles-paths');
-                          if (raw) onDropFilesIntoPath(JSON.parse(raw), pf.path, !e.ctrlKey);
-                        }}
-                      >
-                        <ShellIcon path={pf.path} size={16} isDir />
-                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{pf.name}</span>
                       </button>
                     );
                   })}
@@ -254,15 +243,30 @@ export const Sidebar: React.FC<Props> = ({
                     onClick={() => onNavigate(loc)}
                     onContextMenu={(e) => {
                       e.preventDefault();
-                      setCtxMenu({ x: e.clientX, y: e.clientY, kind: 'drive', path: drv.path, name: drv.name, removable: drv.kind === 'Removable' });
+                      e.stopPropagation();
+                      onSidebarContextMenu({
+                        kind: 'drive',
+                        path: drv.path,
+                        name: drv.name,
+                        removable: drv.kind === 'Removable',
+                        x: e.clientX,
+                        y: e.clientY,
+                      });
                     }}
-                    onDragOver={(e) => { e.preventDefault(); setDropHover(drv.path); }}
+                    onDragOver={(e) => {
+                      if (hasActiveDrag(e)) {
+                        e.preventDefault();
+                        setDropHover(drv.path);
+                      }
+                    }}
                     onDragLeave={() => setDropHover(null)}
                     onDrop={(e) => {
                       e.preventDefault();
+                      e.stopPropagation();
                       setDropHover(null);
-                      const raw = e.dataTransfer.getData('application/x-rustfiles-paths');
-                      if (raw) onDropFilesIntoPath(JSON.parse(raw), drv.path, !e.ctrlKey);
+                      const srcs = extractDragPaths(e);
+                      clearDragPaths();
+                      if (srcs.length) onDropFilesIntoPath(srcs, drv.path, !e.ctrlKey);
                     }}
                   >
                     <ShellIcon path={drv.path} size={16} isDir />
@@ -342,43 +346,6 @@ export const Sidebar: React.FC<Props> = ({
       </div>
 
       <div className={`splitter-v ${draggingSplit ? 'dragging' : ''}`} onMouseDown={startResize} />
-
-      {ctxMenu && (
-        <div className="fluent-menu" style={{ left: ctxMenu.x, top: ctxMenu.y, minWidth: 185 }} onClick={(e) => e.stopPropagation()}>
-          <button className="menu-row" onClick={() => { onOpenNewTab({ type: 'Folder', path: ctxMenu.path }); setCtxMenu(null); }}>
-            <span>Open in new tab</span>
-          </button>
-          <button className="menu-row" onClick={() => { api.openInExplorer(ctxMenu.path); setCtxMenu(null); }}>
-            <span>Open in File Explorer</span>
-          </button>
-          {ctxMenu.kind === 'pin' && (
-            <button className="menu-row" onClick={() => { onUnpinFolder(ctxMenu.path); setCtxMenu(null); }}>
-              <span>Unpin from Sidebar</span>
-            </button>
-          )}
-          {ctxMenu.kind === 'drive' && ctxMenu.removable && (
-            <button
-              className="menu-row"
-              onClick={async () => {
-                try {
-                  await api.ejectDrive(ctxMenu.path);
-                  onToast(`Ejected ${ctxMenu.name}`);
-                } catch (err) {
-                  onToast(String(err));
-                }
-                setCtxMenu(null);
-              }}
-            >
-              <span>Eject removable drive</span>
-            </button>
-          )}
-          {ctxMenu.kind === 'drive' && (
-            <button className="menu-row" onClick={() => { api.openStorageSense(); setCtxMenu(null); }}>
-              <span>Storage Sense</span>
-            </button>
-          )}
-        </div>
-      )}
     </>
   );
 };

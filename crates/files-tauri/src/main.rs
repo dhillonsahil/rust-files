@@ -3,12 +3,18 @@
 use base64::Engine;
 use files_core::persistence::{RecentsDb, RustFilesPaths, SavedSession, TagsDb};
 use files_core::*;
+#[cfg(windows)]
 use files_win32::*;
+#[cfg(not(windows))]
+mod platform_linux;
+#[cfg(not(windows))]
+use platform_linux::*;
 use image::ImageFormat;
+#[cfg(windows)]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde::Serialize;
 use std::collections::HashMap;
-use std::io::Cursor;
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -22,10 +28,12 @@ struct AppState {
     watcher: Mutex<FolderWatcher>,
     search_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     op_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    #[allow(dead_code)]
     thumb_cache: Arc<RwLock<HashMap<String, Vec<u8>>>>,
     hwnd_raw: Mutex<isize>,
 }
 
+#[cfg(windows)]
 fn normalize_win_path(p: &Path) -> PathBuf {
     let s = p.to_string_lossy();
     let bytes = s.as_bytes();
@@ -131,24 +139,45 @@ enum PreviewPayload {
         files: usize,
         dirs: usize,
         total_bytes: u64,
+        top_items: Vec<String>,
     },
     Image {
         width: u32,
         height: u32,
         data_url: String,
     },
+    Video {
+        url: String,
+        ext: String,
+        size: u64,
+    },
+    Audio {
+        url: String,
+        ext: String,
+        size: u64,
+    },
+    Pdf {
+        url: String,
+        size: u64,
+    },
     Text {
         content: String,
         line_count: usize,
+        ext: String,
+        truncated: bool,
     },
     Archive {
         entries: Vec<ArchiveEntryInfo>,
+        total_count: usize,
     },
     Shortcut {
         target: Option<String>,
     },
     Binary {
         size: u64,
+        hex_preview: String,
+        ascii_preview: String,
+        ext: String,
     },
 }
 
@@ -520,6 +549,38 @@ fn cancel_search(state: State<'_, AppState>, search_id: String) {
     }
 }
 
+fn filemedia_url(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let enc = urlencoding::encode(&raw);
+    if cfg!(windows) {
+        format!("http://filemedia.localhost/?path={enc}")
+    } else {
+        format!("filemedia://localhost/?path={enc}")
+    }
+}
+
+fn format_hex_ascii(bytes: &[u8]) -> (String, String) {
+    let mut hex = String::new();
+    let mut ascii = String::new();
+    for (row, chunk) in bytes.chunks(16).enumerate() {
+        hex.push_str(&format!("{:04X}: ", row * 16));
+        for (idx, b) in chunk.iter().enumerate() {
+            if idx == 8 {
+                hex.push(' ');
+            }
+            hex.push_str(&format!("{b:02X} "));
+            ascii.push(if b.is_ascii_graphic() || *b == b' ' {
+                *b as char
+            } else {
+                '.'
+            });
+        }
+        hex.push('\n');
+        ascii.push('\n');
+    }
+    (hex, ascii)
+}
+
 #[tauri::command]
 async fn load_preview(path: String) -> Result<PreviewPayload, String> {
     let p = PathBuf::from(&path);
@@ -530,20 +591,43 @@ async fn load_preview(path: String) -> Result<PreviewPayload, String> {
         if p.is_dir() {
             let cancel = AtomicBool::new(false);
             let (total_bytes, files, dirs) = calculate_folder_size(&p, &cancel);
+            let top_items = std::fs::read_dir(&p)
+                .ok()
+                .map(|rd| {
+                    rd.flatten()
+                        .take(15)
+                        .filter_map(|e| e.file_name().into_string().ok())
+                        .collect()
+                })
+                .unwrap_or_default();
             return PreviewPayload::Folder {
                 files,
                 dirs,
                 total_bytes,
+                top_items,
             };
         }
+        let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
         let ext = p
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
+        let fname_lower = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+
+        if ext == "svg" {
+            return PreviewPayload::Image {
+                width: 0,
+                height: 0,
+                data_url: filemedia_url(&p),
+            };
+        }
         if is_image_extension(&ext) {
             if let Ok(img) = image::open(&p) {
                 let (orig_w, orig_h) = (img.width(), img.height());
-                let thumb = img.thumbnail(800, 800);
+                let thumb = img.thumbnail(900, 900);
                 let mut buf = Vec::new();
                 if thumb.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png).is_ok() {
                     let b64 = base64::engine::general_purpose::STANDARD.encode(&buf);
@@ -555,6 +639,26 @@ async fn load_preview(path: String) -> Result<PreviewPayload, String> {
                 }
             }
         }
+        if is_video_extension(&ext) {
+            return PreviewPayload::Video {
+                url: filemedia_url(&p),
+                ext,
+                size,
+            };
+        }
+        if is_audio_extension(&ext) {
+            return PreviewPayload::Audio {
+                url: filemedia_url(&p),
+                ext,
+                size,
+            };
+        }
+        if is_pdf_extension(&ext) {
+            return PreviewPayload::Pdf {
+                url: filemedia_url(&p),
+                size,
+            };
+        }
         if ext == "lnk" {
             return PreviewPayload::Shortcut {
                 target: resolve_shortcut_target(&p).map(|t| t.display().to_string()),
@@ -562,22 +666,61 @@ async fn load_preview(path: String) -> Result<PreviewPayload, String> {
         }
         if is_archive_extension(&ext) {
             let entries = list_archive_entries(&p).unwrap_or_default();
+            let total_count = entries.len();
             return PreviewPayload::Archive {
-                entries: entries.into_iter().take(200).collect(),
+                entries: entries.into_iter().take(250).collect(),
+                total_count,
             };
         }
-        if is_text_or_code_extension(&ext) {
-            let raw = std::fs::read(&p).unwrap_or_default();
-            let slice = &raw[..raw.len().min(64 * 1024)];
-            let content = String::from_utf8_lossy(slice).to_string();
-            let line_count = content.lines().count();
-            return PreviewPayload::Text {
-                content,
-                line_count,
+        let known_text_name = matches!(
+            fname_lower.as_str(),
+            "readme" | "license" | "dockerfile" | "makefile" | ".gitignore" | ".env" | ".editorconfig"
+        );
+        if is_text_or_code_extension(&ext) || known_text_name {
+            if let Ok(mut f) = std::fs::File::open(&p) {
+                let cap = 128 * 1024;
+                let mut buf = vec![0u8; cap];
+                let n = f.read(&mut buf).unwrap_or(0);
+                let content = String::from_utf8_lossy(&buf[..n]).to_string();
+                let line_count = content.lines().count();
+                return PreviewPayload::Text {
+                    content,
+                    line_count,
+                    ext,
+                    truncated: size > cap as u64,
+                };
+            }
+        }
+        // Smart sniff unknown extension: if valid UTF-8 without NUL in first 8KB, preview as text; else hex+ASCII dump!
+        if let Ok(mut f) = std::fs::File::open(&p) {
+            let sniff_cap = 32 * 1024;
+            let mut buf = vec![0u8; sniff_cap];
+            let n = f.read(&mut buf).unwrap_or(0);
+            let slice = &buf[..n];
+            if n > 0 && !slice.contains(&0) {
+                if let Ok(s) = std::str::from_utf8(slice) {
+                    let line_count = s.lines().count();
+                    return PreviewPayload::Text {
+                        content: s.to_string(),
+                        line_count,
+                        ext,
+                        truncated: size > sniff_cap as u64,
+                    };
+                }
+            }
+            let (hex_preview, ascii_preview) = format_hex_ascii(&slice[..n.min(512)]);
+            return PreviewPayload::Binary {
+                size,
+                hex_preview,
+                ascii_preview,
+                ext,
             };
         }
         PreviewPayload::Binary {
-            size: std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0),
+            size,
+            hex_preview: String::new(),
+            ascii_preview: String::new(),
+            ext,
         }
     })
     .await
@@ -919,7 +1062,7 @@ fn spawn_transfer_background(
                 let _ = app_handle.emit(
                     "task-update",
                     TaskProgressPayload {
-                        task_id: tid,
+                        task_id: tid.clone(),
                         kind: if is_move { "Move".into() } else { "Copy".into() },
                         title,
                         subtitle,
@@ -932,23 +1075,38 @@ fn spawn_transfer_background(
                 let _ = app_handle.emit("folder-changed", dst.to_string_lossy().to_string());
             }
             Err(e) => {
+                let was_cancelled = cancel.load(Ordering::Relaxed);
                 let _ = app_handle.emit(
                     "task-update",
                     TaskProgressPayload {
-                        task_id: tid,
+                        task_id: tid.clone(),
                         kind: if is_move { "Move".into() } else { "Copy".into() },
                         title,
-                        subtitle,
+                        subtitle: if was_cancelled { "Cancelled by user".into() } else { subtitle },
                         progress: 0.0,
                         speed_bps: 0.0,
-                        status: "Failed".into(),
-                        error: Some(e.to_string()),
+                        status: if was_cancelled { "Cancelled".into() } else { "Failed".into() },
+                        error: if was_cancelled { None } else { Some(e.to_string()) },
                     },
                 );
             }
         }
+        if let Ok(mut map) = app_handle.state::<AppState>().op_cancels.lock() {
+            map.remove(&tid);
+        }
     });
     task_id
+}
+
+#[tauri::command]
+fn cancel_task_cmd(state: State<'_, AppState>, task_id: String) -> bool {
+    if let Ok(map) = state.op_cancels.lock() {
+        if let Some(flag) = map.get(&task_id) {
+            flag.store(true, Ordering::Relaxed);
+            return true;
+        }
+    }
+    false
 }
 
 #[tauri::command]
@@ -1286,8 +1444,11 @@ fn open_item_cmd(path: String) -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
-fn open_with_cmd(path: String) {
-    open_with_dialog(Path::new(&path));
+fn open_with_cmd(state: State<'_, AppState>, path: String) {
+    let hwnd = *state.hwnd_raw.lock().unwrap_or_else(|e| e.into_inner());
+    std::thread::spawn(move || {
+        open_with_dialog(hwnd, Path::new(&path));
+    });
 }
 
 #[tauri::command]
@@ -1407,29 +1568,89 @@ fn expand_env_vars_cmd(input: String) -> String {
 
 #[tauri::command]
 fn apply_dwm_theme_cmd(
-    state: State<'_, AppState>,
-    window: tauri::Window,
+    #[allow(unused_variables)] state: State<'_, AppState>,
+    #[allow(unused_variables)] window: tauri::Window,
     theme_mode: ThemeMode,
-    backdrop: BackdropMaterial,
+    #[allow(unused_variables)] backdrop: BackdropMaterial,
 ) -> (bool, String) {
     let dark = match theme_mode {
         ThemeMode::Dark => true,
         ThemeMode::Light => false,
         ThemeMode::System => detect_windows_dark_mode(),
     };
-    let hwnd = *state.hwnd_raw.lock().unwrap_or_else(|e| e.into_inner());
-    if hwnd != 0 {
-        apply_dwm_styling(hwnd, dark, backdrop);
-    } else if let Ok(h) = window.window_handle() {
-        if let RawWindowHandle::Win32(w) = h.as_raw() {
-            let val = w.hwnd.get();
-            if let Ok(mut g) = state.hwnd_raw.lock() {
-                *g = val;
+    #[cfg(windows)]
+    {
+        let hwnd = *state.hwnd_raw.lock().unwrap_or_else(|e| e.into_inner());
+        if hwnd != 0 {
+            apply_dwm_styling(hwnd, dark, backdrop);
+        } else if let Ok(h) = window.window_handle() {
+            if let RawWindowHandle::Win32(w) = h.as_raw() {
+                let val = w.hwnd.get();
+                if let Ok(mut g) = state.hwnd_raw.lock() {
+                    *g = val;
+                }
+                apply_dwm_styling(val, dark, backdrop);
             }
-            apply_dwm_styling(val, dark, backdrop);
         }
     }
     (dark, detect_windows_accent_hex().unwrap_or_else(|| "#0067C0".into()))
+}
+
+fn filemedia_mime(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "mov" => "video/quicktime",
+        "avi" => "video/x-msvideo",
+        "ogv" => "video/ogg",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" | "opus" => "audio/ogg",
+        "flac" => "audio/flac",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "pdf" => "application/pdf",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        _ => "application/octet-stream",
+    }
+}
+
+fn parse_byte_range(range_header: Option<&str>, total_len: u64) -> Option<(u64, u64)> {
+    let h = range_header?.trim();
+    let spec = h.strip_prefix("bytes=")?;
+    let (s_str, e_str) = spec.split_once('-')?;
+    if total_len == 0 {
+        return None;
+    }
+    if s_str.is_empty() {
+        let suffix: u64 = e_str.parse().ok()?;
+        let start = total_len.saturating_sub(suffix);
+        return Some((start, total_len - 1));
+    }
+    let start: u64 = s_str.parse().ok()?;
+    if start >= total_len {
+        return None;
+    }
+    let default_end = (start + 2 * 1024 * 1024 - 1).min(total_len - 1);
+    let end: u64 = if e_str.is_empty() {
+        default_end
+    } else {
+        e_str.parse::<u64>().ok()?.min(total_len - 1).min(start + 4 * 1024 * 1024 - 1)
+    };
+    if end < start {
+        None
+    } else {
+        Some((start, end))
+    }
 }
 
 fn parse_query_params(uri: &str) -> HashMap<String, String> {
@@ -1527,7 +1748,63 @@ fn main() {
                 responder.respond(resp);
             }));
         })
-        .setup(move |app| {
+        .register_asynchronous_uri_scheme_protocol("filemedia", move |_ctx, request, responder| {
+            let uri = request.uri().to_string();
+            let params = parse_query_params(&uri);
+            let path_str = params.get("path").cloned().unwrap_or_default();
+            let range_hdr = request
+                .headers()
+                .get("range")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+
+            enqueue_thumb_work(Box::new(move || {
+                let p = PathBuf::from(&path_str);
+                let Ok(mut file) = std::fs::File::open(&p) else {
+                    let resp = tauri::http::Response::builder()
+                        .status(404)
+                        .header("Access-Control-Allow-Origin", "*")
+                        .body(Vec::new())
+                        .unwrap_or_default();
+                    responder.respond(resp);
+                    return;
+                };
+                let total_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+                let mime = filemedia_mime(&p);
+                if let Some((start, end)) = parse_byte_range(range_hdr.as_deref(), total_len) {
+                    let chunk_len = (end - start + 1) as usize;
+                    let mut buf = vec![0u8; chunk_len];
+                    if file.seek(SeekFrom::Start(start)).is_ok() && file.read_exact(&mut buf).is_ok() {
+                        let resp = tauri::http::Response::builder()
+                            .status(206)
+                            .header("Content-Type", mime)
+                            .header("Accept-Ranges", "bytes")
+                            .header("Content-Range", format!("bytes {start}-{end}/{total_len}"))
+                            .header("Content-Length", chunk_len.to_string())
+                            .header("Access-Control-Allow-Origin", "*")
+                            .body(buf)
+                            .unwrap_or_default();
+                        responder.respond(resp);
+                        return;
+                    }
+                }
+                let cap = (total_len as usize).min(24 * 1024 * 1024);
+                let mut buf = vec![0u8; cap];
+                let n = file.read(&mut buf).unwrap_or(0);
+                buf.truncate(n);
+                let resp = tauri::http::Response::builder()
+                    .status(200)
+                    .header("Content-Type", mime)
+                    .header("Accept-Ranges", "bytes")
+                    .header("Content-Length", n.to_string())
+                    .header("Access-Control-Allow-Origin", "*")
+                    .body(buf)
+                    .unwrap_or_default();
+                responder.respond(resp);
+            }));
+        })
+        .setup(move |#[allow(unused_variables)] app| {
+            #[cfg(windows)]
             if let Some(win) = app.get_webview_window("main") {
                 let dark = match settings.appearance.theme_mode {
                     ThemeMode::Dark => true,
@@ -1573,6 +1850,7 @@ fn main() {
             execute_bulk_rename_cmd,
             check_conflicts_cmd,
             transfer_items_cmd,
+            cancel_task_cmd,
             delete_items_cmd,
             restore_recycle_items_cmd,
             empty_recycle_bin_cmd,

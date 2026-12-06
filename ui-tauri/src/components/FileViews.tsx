@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, Check, ChevronRight, FolderOpen, Search } from 'lucide-react';
+import { beginDragPaths, clearDragPaths, extractDragPaths, hasActiveDrag } from '../drag';
 import {
   AppSettings,
   FileEntry,
@@ -138,8 +139,7 @@ export const FileViews: React.FC<Props> = ({
 
   const startDrag = (e: React.DragEvent, entry: FileEntry) => {
     const dragPaths = pane.selected.includes(entry.path) ? pane.selected : [entry.path];
-    e.dataTransfer.setData('application/x-rustfiles-paths', JSON.stringify(dragPaths));
-    e.dataTransfer.effectAllowed = 'copyMove';
+    beginDragPaths(e, dragPaths);
   };
 
   const handleMarqueeStart = (e: React.MouseEvent) => {
@@ -241,6 +241,7 @@ export const FileViews: React.FC<Props> = ({
                     data-entry-path={entry.path}
                     draggable={!isInline}
                     onDragStart={(e) => startDrag(e, entry)}
+                    onDragEnd={clearDragPaths}
                     onDragOver={(e) => {
                       if (isDir) {
                         e.preventDefault();
@@ -254,8 +255,9 @@ export const FileViews: React.FC<Props> = ({
                       e.preventDefault();
                       e.stopPropagation();
                       setDropHoverPath(null);
-                      const raw = e.dataTransfer.getData('application/x-rustfiles-paths');
-                      if (raw) onDropFilesIntoPath(JSON.parse(raw), entry.path, !e.ctrlKey);
+                      const srcs = extractDragPaths(e);
+                      clearDragPaths();
+                      if (srcs.length) onDropFilesIntoPath(srcs, entry.path, !e.ctrlKey);
                     }}
                     className={`details-row ${isSel ? 'selected' : ''} ${isCut ? 'cut' : ''} ${dropHoverPath === entry.path ? 'drop-hover' : ''}`}
                     style={{ height: 28, margin: '1px 2px', padding: '0 8px', justifyContent: 'space-between' }}
@@ -342,8 +344,9 @@ export const FileViews: React.FC<Props> = ({
                   e.preventDefault();
                   e.stopPropagation();
                   setDropHoverPath(null);
-                  const raw = e.dataTransfer.getData('application/x-rustfiles-paths');
-                  if (raw) onDropFilesIntoPath(JSON.parse(raw), col.folder, !e.ctrlKey);
+                  const srcs = extractDragPaths(e);
+                  clearDragPaths();
+                  if (srcs.length) onDropFilesIntoPath(srcs, col.folder, !e.ctrlKey);
                 }}
               />
             </div>
@@ -448,6 +451,7 @@ export const FileViews: React.FC<Props> = ({
         data-entry-path={entry.path}
         draggable={!isInline}
         onDragStart={(e) => startDrag(e, entry)}
+        onDragEnd={clearDragPaths}
         onDragOver={(e) => {
           if (isDir) {
             e.preventDefault();
@@ -461,8 +465,9 @@ export const FileViews: React.FC<Props> = ({
           e.preventDefault();
           e.stopPropagation();
           setDropHoverPath(null);
-          const raw = e.dataTransfer.getData('application/x-rustfiles-paths');
-          if (raw) onDropFilesIntoPath(JSON.parse(raw), entry.path, !e.ctrlKey);
+          const srcs = extractDragPaths(e);
+          clearDragPaths();
+          if (srcs.length) onDropFilesIntoPath(srcs, entry.path, !e.ctrlKey);
         }}
         className={`grid-tile ${isSel ? 'selected' : ''} ${isCut ? 'cut' : ''} ${dropHoverPath === entry.path ? 'drop-hover' : ''}`}
         style={{ width: cardW }}
@@ -493,12 +498,15 @@ export const FileViews: React.FC<Props> = ({
       ref={containerRef}
       className="view-scroll"
       onMouseDown={handleMarqueeStart}
-      onDragOver={(e) => { if (currentDir) e.preventDefault(); }}
+      onDragOver={(e) => {
+        if (currentDir && hasActiveDrag(e)) e.preventDefault();
+      }}
       onDrop={(e) => {
-        if (!currentDir || e.target !== e.currentTarget) return;
+        if (!currentDir) return;
         e.preventDefault();
-        const raw = e.dataTransfer.getData('application/x-rustfiles-paths');
-        if (raw) onDropFilesIntoPath(JSON.parse(raw), currentDir, !e.ctrlKey);
+        const srcs = extractDragPaths(e);
+        clearDragPaths();
+        if (srcs.length) onDropFilesIntoPath(srcs, currentDir, !e.ctrlKey);
       }}
       onContextMenu={(e) => {
         if (e.target === e.currentTarget || (e.target as HTMLElement).classList.contains('empty-fill-zone')) {
@@ -569,6 +577,7 @@ export const FileViews: React.FC<Props> = ({
                 data-entry-path={entry.path}
                 draggable={!isInline}
                 onDragStart={(e) => startDrag(e, entry)}
+                onDragEnd={clearDragPaths}
                 onDragOver={(e) => { if (isDir) { e.preventDefault(); e.stopPropagation(); setDropHoverPath(entry.path); } }}
                 onDragLeave={() => setDropHoverPath(null)}
                 onDrop={(e) => {
@@ -576,8 +585,9 @@ export const FileViews: React.FC<Props> = ({
                   e.preventDefault();
                   e.stopPropagation();
                   setDropHoverPath(null);
-                  const raw = e.dataTransfer.getData('application/x-rustfiles-paths');
-                  if (raw) onDropFilesIntoPath(JSON.parse(raw), entry.path, !e.ctrlKey);
+                  const srcs = extractDragPaths(e);
+                  clearDragPaths();
+                  if (srcs.length) onDropFilesIntoPath(srcs, entry.path, !e.ctrlKey);
                 }}
                 className={`details-row ${isSel ? 'selected' : ''} ${isCut ? 'cut' : ''} ${dropHoverPath === entry.path ? 'drop-hover' : ''}`}
                 style={{ height: rowH }}
@@ -659,7 +669,19 @@ export const FileViews: React.FC<Props> = ({
                     data-entry-path={entry.path}
                     draggable={!isInline}
                     onDragStart={(e) => startDrag(e, entry)}
-                    className={`details-row list-row ${isSel ? 'selected' : ''} ${isCut ? 'cut' : ''}`}
+                    onDragEnd={clearDragPaths}
+                    onDragOver={(e) => { if (isDir) { e.preventDefault(); e.stopPropagation(); setDropHoverPath(entry.path); } }}
+                    onDragLeave={() => setDropHoverPath(null)}
+                    onDrop={(e) => {
+                      if (!isDir) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setDropHoverPath(null);
+                      const srcs = extractDragPaths(e);
+                      clearDragPaths();
+                      if (srcs.length) onDropFilesIntoPath(srcs, entry.path, !e.ctrlKey);
+                    }}
+                    className={`details-row list-row ${isSel ? 'selected' : ''} ${isCut ? 'cut' : ''} ${dropHoverPath === entry.path ? 'drop-hover' : ''}`}
                     style={{ height: rowH, gap: 8, paddingLeft: 12 }}
                     onClick={(e) => handleEntryClick(e, entry)}
                     onDoubleClick={(e) => { e.stopPropagation(); onOpenEntry(entry); }}
@@ -702,7 +724,19 @@ export const FileViews: React.FC<Props> = ({
                 data-entry-path={entry.path}
                 draggable
                 onDragStart={(e) => startDrag(e, entry)}
-                className={`drive-card ${isSel ? 'selected' : ''} ${isCut ? 'cut' : ''}`}
+                onDragEnd={clearDragPaths}
+                onDragOver={(e) => { if (isDir) { e.preventDefault(); e.stopPropagation(); setDropHoverPath(entry.path); } }}
+                onDragLeave={() => setDropHoverPath(null)}
+                onDrop={(e) => {
+                  if (!isDir) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setDropHoverPath(null);
+                  const srcs = extractDragPaths(e);
+                  clearDragPaths();
+                  if (srcs.length) onDropFilesIntoPath(srcs, entry.path, !e.ctrlKey);
+                }}
+                className={`drive-card ${isSel ? 'selected' : ''} ${isCut ? 'cut' : ''} ${dropHoverPath === entry.path ? 'drop-hover' : ''}`}
                 style={{
                   borderColor: isSel ? 'var(--accent)' : 'var(--border)',
                   background: isSel ? 'var(--selected-bg)' : 'var(--card-bg)',

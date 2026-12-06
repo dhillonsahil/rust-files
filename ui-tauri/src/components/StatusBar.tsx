@@ -1,5 +1,5 @@
 import React from 'react';
-import { Columns2, GitBranch, Image, LayoutGrid, LayoutList, List } from 'lucide-react';
+import { Columns2, GitBranch, Image, LayoutGrid, LayoutList, List, X } from 'lucide-react';
 import { AppSettings, DriveInfo, LayoutMode, PaneState, TaskCard, formatSize } from '../types';
 
 interface Props {
@@ -9,6 +9,7 @@ interface Props {
   activeTask: TaskCard | null;
   onSetLayout: (mode: LayoutMode) => void;
   onOpenStatusCenter: () => void;
+  onCancelTask: (taskId: string) => void;
 }
 
 export const StatusBar: React.FC<Props> = ({
@@ -18,6 +19,7 @@ export const StatusBar: React.FC<Props> = ({
   activeTask,
   onSetLayout,
   onOpenStatusCenter,
+  onCancelTask,
 }) => {
   if (!settings.appearance.show_status_bar || pane.location.type === 'Settings') return null;
 
@@ -48,9 +50,19 @@ export const StatusBar: React.FC<Props> = ({
           </span>
         )}
         {activeTask && (
-          <button className="icon-btn" style={{ height: 20, fontSize: 11.5, color: 'var(--accent)' }} onClick={onOpenStatusCenter}>
-            {activeTask.title} ({Math.round(activeTask.progress * 100)}%)
-          </button>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, background: 'var(--card-bg)', border: '1px solid var(--border)', borderRadius: 4, padding: '1px 6px' }}>
+            <button className="icon-btn" style={{ height: 18, fontSize: 11.5, color: 'var(--accent)', padding: '0 4px' }} onClick={onOpenStatusCenter}>
+              {activeTask.title} ({Math.round(activeTask.progress * 100)}%)
+            </button>
+            <button
+              className="icon-btn"
+              style={{ height: 18, minWidth: 18, padding: 0, color: 'var(--danger)' }}
+              title="Cancel operation"
+              onClick={() => onCancelTask(activeTask.taskId)}
+            >
+              <X size={12} />
+            </button>
+          </div>
         )}
       </div>
 

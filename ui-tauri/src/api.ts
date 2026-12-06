@@ -103,6 +103,7 @@ export const api = {
     invoke<string[]>('check_conflicts_cmd', { sources, destDir }),
   transferItems: (sources: string[], destDir: string, isMove: boolean, policy: ConflictResolution) =>
     invoke<string>('transfer_items_cmd', { sources, destDir, isMove, policy }),
+  cancelTask: (taskId: string) => invoke<boolean>('cancel_task_cmd', { taskId }),
   deleteItems: (paths: string[], permanent: boolean) => invoke<void>('delete_items_cmd', { paths, permanent }),
   restoreRecycleItems: (pairs: [string, string][]) => invoke<number>('restore_recycle_items_cmd', { pairs }),
   emptyRecycleBin: () => invoke<void>('empty_recycle_bin_cmd'),

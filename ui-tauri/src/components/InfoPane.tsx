@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { FolderOpen, RotateCw, ZoomIn, ZoomOut } from 'lucide-react';
+import { Copy, FileAudio, FileText, FileVideo, FolderOpen, RotateCw, ZoomIn, ZoomOut } from 'lucide-react';
 import { api } from '../api';
 import {
   AppSettings,
@@ -23,6 +23,14 @@ interface Props {
   onRotateRight: (path: string) => void;
 }
 
+function renderCsvRows(content: string): string[][] {
+  return content
+    .split(/\r?\n/)
+    .filter((l) => l.trim().length > 0)
+    .slice(0, 60)
+    .map((line) => line.split(',').map((cell) => cell.replace(/^"|"$/g, '')));
+}
+
 export const InfoPane: React.FC<Props> = ({
   settings,
   selectedEntry,
@@ -36,9 +44,11 @@ export const InfoPane: React.FC<Props> = ({
   const [preview, setPreview] = useState<PreviewPayload | null>(null);
   const [loading, setLoading] = useState(false);
   const [zoom, setZoom] = useState(1);
+  const [rawMode, setRawMode] = useState(false);
 
   useEffect(() => {
     setZoom(1);
+    setRawMode(false);
     if (!selectedEntry) {
       setPreview(null);
       return;
@@ -161,56 +171,186 @@ export const InfoPane: React.FC<Props> = ({
               </div>
             </div>
           ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              <div style={{ display: 'flex', gap: 6 }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, height: '100%' }}>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                 <button className="btn-secondary" style={{ height: 26, minWidth: 64, padding: '0 8px' }} onClick={() => api.openItem(selectedEntry.path)}>
                   Open
                 </button>
                 <button className="btn-secondary" style={{ height: 26, minWidth: 74, padding: '0 8px' }} onClick={() => api.openInExplorer(selectedEntry.path)}>
-                  <FolderOpen size={12} /> Explorer
+                  <FolderOpen size={12} /> Reveal
                 </button>
               </div>
               {loading && <div>Loading preview...</div>}
+
               {!loading && preview?.kind === 'image' && (
                 <>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
                     <button className="icon-btn" onClick={() => setZoom((z) => Math.max(0.25, z - 0.25))}><ZoomOut size={13} /></button>
                     <span style={{ fontSize: 12 }}>{Math.round(zoom * 100)}%</span>
                     <button className="icon-btn" onClick={() => setZoom((z) => Math.min(4, z + 0.25))}><ZoomIn size={13} /></button>
-                    <button className="icon-btn" onClick={() => onRotateRight(selectedEntry.path)}><RotateCw size={13} /></button>
+                    <button className="icon-btn" title="Rotate 90°" onClick={() => onRotateRight(selectedEntry.path)}><RotateCw size={13} /></button>
                   </div>
                   <div style={{ overflow: 'auto', textAlign: 'center' }}>
                     <img src={preview.data_url} style={{ width: `${Math.round(zoom * 100)}%`, maxWidth: 'none', borderRadius: 6 }} />
                   </div>
-                  <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{preview.width} × {preview.height} px</div>
+                  {preview.width > 0 && (
+                    <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{preview.width} × {preview.height} px</div>
+                  )}
                 </>
               )}
+
+              {!loading && preview?.kind === 'video' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--text-secondary)' }}>
+                    <FileVideo size={14} color="var(--accent)" />
+                    <span>{preview.ext.toUpperCase()} Video · {formatSize(preview.size, settings.folders.size_unit_format)}</span>
+                  </div>
+                  <video
+                    key={preview.url}
+                    src={preview.url}
+                    controls
+                    preload="metadata"
+                    style={{ width: '100%', maxHeight: 360, borderRadius: 6, background: '#000' }}
+                  />
+                </div>
+              )}
+
+              {!loading && preview?.kind === 'audio' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 10, padding: 12, background: 'var(--card-bg)', border: '1px solid var(--border)', borderRadius: 8 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                    <FileAudio size={28} color="var(--accent)" />
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{selectedEntry.name}</div>
+                      <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                        {preview.ext.toUpperCase()} Audio · {formatSize(preview.size, settings.folders.size_unit_format)}
+                      </div>
+                    </div>
+                  </div>
+                  <audio key={preview.url} src={preview.url} controls style={{ width: '100%' }} />
+                </div>
+              )}
+
+              {!loading && preview?.kind === 'pdf' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6, flex: 1, minHeight: 360 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--text-secondary)' }}>
+                    <FileText size={14} color="var(--accent)" />
+                    <span>PDF Document · {formatSize(preview.size, settings.folders.size_unit_format)}</span>
+                  </div>
+                  <iframe
+                    key={preview.url}
+                    src={preview.url}
+                    title={selectedEntry.name}
+                    style={{ width: '100%', flex: 1, minHeight: 340, border: '1px solid var(--border)', borderRadius: 6, background: '#fff' }}
+                  />
+                </div>
+              )}
+
               {!loading && preview?.kind === 'text' && (
                 <>
-                  <div style={{ fontSize: 11.5, color: 'var(--text-tertiary)' }}>{preview.line_count} lines (up to 64 KB)</div>
-                  <pre className="selectable" style={{ margin: 0, fontSize: 11.5, fontFamily: 'Cascadia Mono, Consolas, monospace', whiteSpace: 'pre-wrap', background: 'var(--surface-bg)', padding: 10, borderRadius: 6, border: '1px solid var(--border)' }}>
-                    {preview.content}
-                  </pre>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 11.5, color: 'var(--text-tertiary)' }}>
+                    <span>
+                      {preview.ext ? `${preview.ext.toUpperCase()} · ` : ''}{preview.line_count} lines{preview.truncated ? ' (first 128 KB)' : ''}
+                    </span>
+                    <div style={{ display: 'flex', gap: 4 }}>
+                      {preview.ext === 'csv' && (
+                        <button className="btn-secondary" style={{ height: 22, minWidth: 52, fontSize: 11, padding: '0 6px' }} onClick={() => setRawMode((v) => !v)}>
+                          {rawMode ? 'Table' : 'Raw'}
+                        </button>
+                      )}
+                      <button className="btn-secondary" style={{ height: 22, minWidth: 52, fontSize: 11, padding: '0 6px' }} onClick={() => api.copyText(preview.content)}>
+                        <Copy size={11} /> Copy
+                      </button>
+                    </div>
+                  </div>
+                  {preview.ext === 'csv' && !rawMode ? (
+                    <div style={{ overflow: 'auto', maxHeight: 420, border: '1px solid var(--border)', borderRadius: 6, background: 'var(--surface-bg)' }}>
+                      <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11.5 }}>
+                        <tbody>
+                          {renderCsvRows(preview.content).map((row, ri) => (
+                            <tr key={ri} style={{ background: ri === 0 ? 'var(--toolbar-bg)' : undefined, fontWeight: ri === 0 ? 600 : 400 }}>
+                              {row.map((cell, ci) => (
+                                <td key={ci} style={{ borderBottom: '1px solid var(--divider)', borderRight: '1px solid var(--divider)', padding: '3px 6px', whiteSpace: 'nowrap' }}>
+                                  {cell}
+                                </td>
+                              ))}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : (
+                    <pre className="selectable" style={{ margin: 0, fontSize: 11.5, fontFamily: 'Cascadia Mono, Consolas, monospace', whiteSpace: 'pre-wrap', wordBreak: 'break-word', background: 'var(--surface-bg)', padding: 10, borderRadius: 6, border: '1px solid var(--border)', overflowX: 'auto' }}>
+                      {(() => {
+                        if (preview.ext === 'json') {
+                          try {
+                            return JSON.stringify(JSON.parse(preview.content), null, 2);
+                          } catch {
+                            return preview.content;
+                          }
+                        }
+                        return preview.content;
+                      })()}
+                    </pre>
+                  )}
                 </>
               )}
+
               {!loading && preview?.kind === 'folder' && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  <div><b>Subfolders:</b> {preview.dirs}</div>
-                  <div><b>Files:</b> {preview.files}</div>
-                  <div><b>Total size:</b> {formatSize(preview.total_bytes, settings.folders.size_unit_format)}</div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div style={{ padding: 10, background: 'var(--card-bg)', border: '1px solid var(--border)', borderRadius: 6, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    <div><b>Subfolders:</b> {preview.dirs}</div>
+                    <div><b>Files:</b> {preview.files}</div>
+                    <div><b>Total size:</b> {formatSize(preview.total_bytes, settings.folders.size_unit_format)}</div>
+                  </div>
+                  {preview.top_items && preview.top_items.length > 0 && (
+                    <div>
+                      <div style={{ fontWeight: 600, fontSize: 12, marginBottom: 4 }}>Contents</div>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 2, fontSize: 12, color: 'var(--text-secondary)' }}>
+                        {preview.top_items.map((n) => (
+                          <div key={n} style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>• {n}</div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
+
               {!loading && preview?.kind === 'archive' && (
                 <div>
-                  <div style={{ fontWeight: 600, marginBottom: 6 }}>Archive Contents ({preview.entries.length})</div>
-                  {preview.entries.map((ae) => <div key={ae.inner_path} style={{ fontSize: 12 }}>{ae.inner_path}</div>)}
+                  <div style={{ fontWeight: 600, marginBottom: 6 }}>
+                    Archive Contents ({preview.total_count}{preview.total_count > preview.entries.length ? `, showing ${preview.entries.length}` : ''})
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 3, maxHeight: 400, overflowY: 'auto' }}>
+                    {preview.entries.map((ae) => (
+                      <div key={ae.inner_path} style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, gap: 8 }}>
+                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{ae.inner_path}</span>
+                        {!ae.is_dir && <span style={{ color: 'var(--text-tertiary)', flexShrink: 0 }}>{formatSize(ae.size, settings.folders.size_unit_format)}</span>}
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
+
               {!loading && preview?.kind === 'shortcut' && (
-                <div><b>Target:</b> {preview.target || 'Unresolved'}</div>
+                <div style={{ padding: 10, background: 'var(--card-bg)', border: '1px solid var(--border)', borderRadius: 6 }}>
+                  <b>Shortcut Target:</b>
+                  <div className="selectable" style={{ fontSize: 12, marginTop: 4, wordBreak: 'break-all', color: 'var(--text-secondary)' }}>
+                    {preview.target || 'Unresolved'}
+                  </div>
+                </div>
               )}
+
               {!loading && preview?.kind === 'binary' && (
-                <div>Binary file — {formatSize(preview.size, settings.folders.size_unit_format)}</div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                    {preview.ext ? `${preview.ext.toUpperCase()} Binary` : 'Binary File'} · {formatSize(preview.size, settings.folders.size_unit_format)}
+                  </div>
+                  {preview.hex_preview && (
+                    <pre className="selectable" style={{ margin: 0, fontSize: 10.5, fontFamily: 'Cascadia Mono, Consolas, monospace', whiteSpace: 'pre', overflowX: 'auto', background: 'var(--surface-bg)', padding: 8, borderRadius: 6, border: '1px solid var(--border)' }}>
+                      {preview.hex_preview}
+                    </pre>
+                  )}
+                </div>
               )}
             </div>
           )}

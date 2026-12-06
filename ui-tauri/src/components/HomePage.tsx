@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { ChevronDown, ChevronRight, Pin, Trash2 } from 'lucide-react';
-import { api } from '../api';
+import { extractDragPaths, hasActiveDrag } from '../drag';
 import {
   AppSettings,
   DriveInfo,
@@ -10,13 +10,22 @@ import {
 } from '../types';
 import { ShellIcon } from './ShellIcon';
 
+export type HomeCtxTarget =
+  | { kind: 'qa'; path: string; name: string; x: number; y: number }
+  | { kind: 'drive'; path: string; name: string; removable: boolean; x: number; y: number }
+  | { kind: 'recent'; path: string; name: string; x: number; y: number }
+  | { kind: 'bg'; x: number; y: number };
+
 interface Props {
   settings: AppSettings;
   quickAccess: PinnedFolder[];
   drives: DriveInfo[];
   recentFiles: string[];
+  isPinnedPath: (path: string) => boolean;
   onNavigate: (loc: PaneLocation) => void;
   onOpenFile: (path: string) => void;
+  onHomeContextMenu: (target: HomeCtxTarget) => void;
+  onDropFilesIntoPath: (sources: string[], dest: string, isMove: boolean) => void;
 }
 
 export const HomePage: React.FC<Props> = ({
@@ -24,8 +33,11 @@ export const HomePage: React.FC<Props> = ({
   quickAccess,
   drives,
   recentFiles,
+  isPinnedPath,
   onNavigate,
   onOpenFile,
+  onHomeContextMenu,
+  onDropFilesIntoPath,
 }) => {
   const [secOpen, setSecOpen] = useState({
     qa: settings.general.quick_access_expanded,
@@ -33,15 +45,31 @@ export const HomePage: React.FC<Props> = ({
     tags: settings.general.file_tags_expanded,
     recents: settings.general.recent_files_expanded,
   });
+  const [dropHover, setDropHover] = useState<string | null>(null);
+
+  const unpinned = new Set((settings.general.unpinned_default_paths ?? []).map((p) => p.toLowerCase()));
+  const visibleDefaults = quickAccess.filter((q) => !unpinned.has(q.path.toLowerCase()));
+  const customPins = settings.general.pinned_folders.filter(
+    (p) => !visibleDefaults.some((d) => d.path.toLowerCase() === p.path.toLowerCase())
+  );
 
   const qaCards: { title: string; subtitle: string; loc: PaneLocation; path?: string; isRb?: boolean }[] = [
-    ...quickAccess.map((q) => ({ title: q.name, subtitle: q.path, loc: { type: 'Folder' as const, path: q.path }, path: q.path })),
-    ...settings.general.pinned_folders.map((p) => ({ title: p.name, subtitle: p.path, loc: { type: 'Folder' as const, path: p.path }, path: p.path })),
+    ...visibleDefaults.map((q) => ({ title: q.name, subtitle: q.path, loc: { type: 'Folder' as const, path: q.path }, path: q.path })),
+    ...customPins.map((p) => ({ title: p.name, subtitle: p.path, loc: { type: 'Folder' as const, path: p.path }, path: p.path })),
     { title: 'Recycle Bin', subtitle: 'Recycle Bin', loc: { type: 'RecycleBin' }, isRb: true },
   ];
 
   return (
-    <div className="home-scroll">
+    <div
+      className="home-scroll"
+      onContextMenu={(e) => {
+        if (e.target === e.currentTarget) {
+          e.preventDefault();
+          e.stopPropagation();
+          onHomeContextMenu({ kind: 'bg', x: e.clientX, y: e.clientY });
+        }
+      }}
+    >
       {settings.general.show_quick_access_widget && (
         <section>
           <button className="home-section-header" onClick={() => setSecOpen((s) => ({ ...s, qa: !s.qa }))}>
@@ -50,20 +78,48 @@ export const HomePage: React.FC<Props> = ({
           </button>
           {secOpen.qa && (
             <div className="qa-grid">
-              {qaCards.map((c) => (
-                <div
-                  key={c.title + c.subtitle}
-                  className="qa-card"
-                  title={c.subtitle}
-                  onClick={() => onNavigate(c.loc)}
-                >
-                  <span className="qa-pin-badge"><Pin size={11} /></span>
-                  {c.isRb ? <Trash2 size={28} color="var(--accent)" /> : <ShellIcon path={c.path!} size={32} isDir />}
-                  <span style={{ fontSize: 12.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '100%' }}>
-                    {c.title}
-                  </span>
-                </div>
-              ))}
+              {qaCards.map((c) => {
+                const pinned = c.path ? isPinnedPath(c.path) : true;
+                return (
+                  <div
+                    key={c.title + c.subtitle}
+                    className={`qa-card ${dropHover === c.path ? 'drop-hover' : ''}`}
+                    style={dropHover === c.path ? { borderColor: 'var(--accent)', background: 'var(--selected-bg)' } : undefined}
+                    title={c.subtitle}
+                    onClick={() => onNavigate(c.loc)}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (c.path) {
+                        onHomeContextMenu({ kind: 'qa', path: c.path, name: c.title, x: e.clientX, y: e.clientY });
+                      } else {
+                        onHomeContextMenu({ kind: 'bg', x: e.clientX, y: e.clientY });
+                      }
+                    }}
+                    onDragOver={(e) => {
+                      if (c.path && hasActiveDrag(e)) {
+                        e.preventDefault();
+                        setDropHover(c.path);
+                      }
+                    }}
+                    onDragLeave={() => setDropHover(null)}
+                    onDrop={(e) => {
+                      if (!c.path) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setDropHover(null);
+                      const srcs = extractDragPaths(e);
+                      if (srcs.length) onDropFilesIntoPath(srcs, c.path, !e.ctrlKey);
+                    }}
+                  >
+                    {pinned && <span className="qa-pin-badge"><Pin size={11} /></span>}
+                    {c.isRb ? <Trash2 size={28} color="var(--accent)" /> : <ShellIcon path={c.path!} size={32} isDir />}
+                    <span style={{ fontSize: 12.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '100%' }}>
+                      {c.title}
+                    </span>
+                  </div>
+                );
+              })}
             </div>
           )}
         </section>
@@ -80,7 +136,38 @@ export const HomePage: React.FC<Props> = ({
               {drives.map((d) => {
                 const usedFrac = d.total_bytes > 0 ? Math.min(1, Math.max(0, (d.total_bytes - d.free_bytes) / d.total_bytes)) : 0;
                 return (
-                  <div key={d.path} className="drive-card" onClick={() => onNavigate({ type: 'Folder', path: d.path })}>
+                  <div
+                    key={d.path}
+                    className={`drive-card ${dropHover === d.path ? 'drop-hover' : ''}`}
+                    style={dropHover === d.path ? { borderColor: 'var(--accent)', background: 'var(--selected-bg)' } : undefined}
+                    onClick={() => onNavigate({ type: 'Folder', path: d.path })}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      onHomeContextMenu({
+                        kind: 'drive',
+                        path: d.path,
+                        name: d.name,
+                        removable: d.kind === 'Removable',
+                        x: e.clientX,
+                        y: e.clientY,
+                      });
+                    }}
+                    onDragOver={(e) => {
+                      if (hasActiveDrag(e)) {
+                        e.preventDefault();
+                        setDropHover(d.path);
+                      }
+                    }}
+                    onDragLeave={() => setDropHover(null)}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setDropHover(null);
+                      const srcs = extractDragPaths(e);
+                      if (srcs.length) onDropFilesIntoPath(srcs, d.path, !e.ctrlKey);
+                    }}
+                  >
                     <ShellIcon path={d.path} size={32} isDir />
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <div style={{ fontWeight: 500, fontSize: 13, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
@@ -160,7 +247,8 @@ export const HomePage: React.FC<Props> = ({
                     onClick={() => onOpenFile(fp)}
                     onContextMenu={(e) => {
                       e.preventDefault();
-                      api.openInExplorer(fp);
+                      e.stopPropagation();
+                      onHomeContextMenu({ kind: 'recent', path: fp, name, x: e.clientX, y: e.clientY });
                     }}
                   >
                     <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>

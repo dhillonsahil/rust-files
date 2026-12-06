@@ -8,7 +8,6 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 files-core = { path = "../files-core" }
-files-win32 = { path = "../files-win32" }
 tauri = { version = "2", features = [] }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -19,3 +18,13 @@ rfd = "0.15"
 raw-window-handle = "0.6"
 urlencoding = "2.1"
 base64 = "0.22"
+
+[target.'cfg(windows)'.dependencies]
+files-win32 = { path = "../files-win32" }
+
+[target.'cfg(not(windows))'.dependencies]
+libc = "0.2"
+notify = "8.0"
+trash = "5.2"
+arboard = "3.4"
+rayon = { workspace = true }

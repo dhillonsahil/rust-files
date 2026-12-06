@@ -49,6 +49,14 @@ export const TitleBar: React.FC<Props> = ({
 
   return (
     <div className="titlebar" onClick={() => setTabCtx(null)}>
+      <img
+        src="/icon.svg"
+        alt="Rust Files"
+        width={18}
+        height={18}
+        draggable={false}
+        style={{ alignSelf: 'center', margin: '0 6px 0 4px', flexShrink: 0 }}
+      />
       {showTabActions && (
         <div style={{ position: 'relative', alignSelf: 'center', marginRight: 4 }}>
           <button

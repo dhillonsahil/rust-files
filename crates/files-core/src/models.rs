@@ -737,16 +737,37 @@ pub fn is_archive_extension(ext: &str) -> bool {
 pub fn is_image_extension(ext: &str) -> bool {
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ico" | "tiff" | "tif" | "tga"
+        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ico" | "tiff" | "tif" | "tga" | "svg" | "avif"
     )
+}
+
+pub fn is_video_extension(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp4" | "webm" | "mkv" | "mov" | "m4v" | "avi" | "ogv" | "wmv" | "flv"
+    )
+}
+
+pub fn is_audio_extension(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp3" | "wav" | "ogg" | "flac" | "m4a" | "aac" | "opus" | "wma"
+    )
+}
+
+pub fn is_pdf_extension(ext: &str) -> bool {
+    ext.eq_ignore_ascii_case("pdf")
 }
 
 pub fn is_text_or_code_extension(ext: &str) -> bool {
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "txt" | "md" | "markdown" | "rs" | "toml" | "json" | "yaml" | "yml" | "xml" | "html"
-            | "htm" | "css" | "js" | "jsx" | "ts" | "tsx" | "py" | "cs" | "xaml" | "cpp"
-            | "c" | "h" | "hpp" | "go" | "java" | "kt" | "swift" | "ps1" | "bat" | "cmd"
-            | "sh" | "ini" | "cfg" | "conf" | "log" | "csv" | "sql" | "gitignore" | "env"
+        "txt" | "md" | "markdown" | "mdx" | "rs" | "toml" | "json" | "jsonc" | "yaml" | "yml"
+            | "xml" | "html" | "htm" | "css" | "scss" | "less" | "js" | "jsx" | "mjs" | "cjs"
+            | "ts" | "tsx" | "py" | "cs" | "xaml" | "cpp" | "cc" | "cxx" | "c" | "h" | "hpp"
+            | "go" | "java" | "kt" | "kts" | "swift" | "ps1" | "psm1" | "bat" | "cmd" | "sh"
+            | "bash" | "zsh" | "fish" | "ini" | "cfg" | "conf" | "log" | "csv" | "tsv" | "sql"
+            | "gitignore" | "gitattributes" | "env" | "vue" | "svelte" | "php" | "rb" | "lua"
+            | "r" | "dart" | "zig" | "lock" | "properties" | "reg" | "inf" | "nfo"
     )
 }

@@ -1,24 +1,42 @@
+#[cfg(windows)]
 pub mod clipboard;
+#[cfg(windows)]
 pub mod drives;
+#[cfg(windows)]
 pub mod enumerator;
+#[cfg(windows)]
 pub mod icons;
+#[cfg(windows)]
 pub mod operations;
+#[cfg(windows)]
 pub mod security;
+#[cfg(windows)]
 pub mod shell;
+#[cfg(windows)]
 pub mod watcher;
+#[cfg(windows)]
 pub mod window;
 
+#[cfg(windows)]
 pub use clipboard::*;
+#[cfg(windows)]
 pub use drives::*;
+#[cfg(windows)]
 pub use enumerator::*;
+#[cfg(windows)]
 pub use icons::*;
+#[cfg(windows)]
 pub use operations::*;
+#[cfg(windows)]
 pub use security::*;
+#[cfg(windows)]
 pub use shell::*;
+#[cfg(windows)]
 pub use watcher::*;
+#[cfg(windows)]
 pub use window::*;
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use std::collections::HashMap;

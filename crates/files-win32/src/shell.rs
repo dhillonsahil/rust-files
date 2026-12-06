@@ -84,10 +84,11 @@ pub fn open_classic_properties(path: &Path) -> Result<(), String> {
 }
 
 pub fn open_in_file_explorer(path: &Path) {
+    use std::os::windows::process::CommandExt;
     if path.is_file() {
-        let _ = Command::new("explorer.exe")
-            .arg(format!("/select,{}", path.display()))
-            .spawn();
+        let mut cmd = Command::new("explorer.exe");
+        cmd.raw_arg(format!("/select,\"{}\"", path.display()));
+        let _ = cmd.spawn();
     } else {
         let _ = Command::new("explorer.exe").arg(path).spawn();
     }
@@ -142,9 +143,22 @@ pub fn eject_removable_drive(drive_root: &Path) -> Result<(), String> {
     }
 }
 
-pub fn open_with_dialog(path: &Path) {
-    let arg = format!("shell32.dll,OpenAs_RunDLL {}", path.to_string_lossy());
-    let _ = Command::new("rundll32.exe").arg(arg).spawn();
+pub fn open_with_dialog(hwnd_raw: isize, path: &Path) {
+    use windows::Win32::UI::Shell::{
+        OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OPENASINFO, SHOpenWithDialog,
+    };
+    let file_w = to_wide_null(&path.to_string_lossy());
+    let info = OPENASINFO {
+        pcszFile: PCWSTR(file_w.as_ptr()),
+        pcszClass: PCWSTR::null(),
+        oaifInFlags: OAIF_ALLOW_REGISTRATION | OAIF_EXEC,
+    };
+    let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+    if unsafe { SHOpenWithDialog(hwnd, &info) }.is_err() {
+        let _ = Command::new("rundll32.exe")
+            .args(["shell32.dll,OpenAs_RunDLL", &path.to_string_lossy()])
+            .spawn();
+    }
 }
 
 pub fn open_terminal_in(dir: &Path, terminal_app: &str, as_admin: bool) -> Result<(), String> {

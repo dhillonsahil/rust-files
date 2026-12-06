@@ -11,7 +11,7 @@ rayon.workspace = true
 notify = "8.0"
 trash = "5.2"
 
-[dependencies.windows]
+[target.'cfg(windows)'.dependencies.windows]
 version = "0.58"
 features = [
     "Win32_Foundation",

@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api';
+import { clearDragPaths, extractDragPaths } from '../drag';
 import {
   FolderAlias,
   PaneLocation,
@@ -319,9 +320,10 @@ export const Omnibar: React.FC<Props> = ({
                     onDragOver={(e) => e.preventDefault()}
                     onDrop={(e) => {
                       e.preventDefault();
-                      const raw = e.dataTransfer.getData('application/x-rustfiles-paths');
-                      if (raw) {
-                        const paths = JSON.parse(raw) as string[];
+                      e.stopPropagation();
+                      const paths = extractDragPaths(e);
+                      clearDragPaths();
+                      if (paths.length) {
                         onDropFilesIntoPath(paths, seg.path, !e.ctrlKey);
                       }
                     }}

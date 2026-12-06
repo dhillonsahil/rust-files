@@ -295,14 +295,16 @@ pub fn enumerate_directory(
         let items = trash::os_limited::list().map_err(|e| e.to_string())?;
         return Ok(items
             .into_iter()
-            .map(|it| FileEntry {
-                path: PathBuf::from(&it.id),
-                name: it.name.clone(),
-                extension: Path::new(&it.name)
-                    .extension()
-                    .map(|e| e.to_string_lossy().to_string())
-                    .unwrap_or_default(),
-                kind: ItemKind::File,
+            .map(|it| {
+                let name_str = it.name.to_string_lossy().to_string();
+                FileEntry {
+                    path: PathBuf::from(&it.id),
+                    extension: Path::new(&name_str)
+                        .extension()
+                        .map(|e| e.to_string_lossy().to_string())
+                        .unwrap_or_default(),
+                    name: name_str,
+                    kind: ItemKind::File,
                 type_name: "Trashed Item".into(),
                 size_bytes: fs::metadata(&it.id).ok().map(|m| m.len()),
                 created: None,

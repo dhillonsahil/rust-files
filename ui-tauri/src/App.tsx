@@ -1260,7 +1260,8 @@ export const App: React.FC = () => {
             }}
           />
 
-          <div className={`panes-wrap ${activeTab.dualPane && activeTab.splitOrientation === 'Horizontal' ? 'horizontal' : ''}`}>
+          <div style={{ flex: 1, minHeight: 0, minWidth: 0, display: 'flex', flexDirection: settings.info_pane.position === 'Bottom' ? 'column' : 'row' }}>
+            <div className={`panes-wrap ${activeTab.dualPane && activeTab.splitOrientation === 'Horizontal' ? 'horizontal' : ''}`}>
             {(activeTab.dualPane ? ([0, 1] as const) : ([activeTab.activePane] as const)).map((pIdx) => {
               const p = activeTab.panes[pIdx];
               const isDualActive = activeTab.dualPane && activeTab.activePane === pIdx;
@@ -1363,41 +1364,42 @@ export const App: React.FC = () => {
                 </div>
               );
             })}
+            </div>
+
+            <InfoPane
+              settings={settings}
+              selectedEntry={selectedEntryForInfo}
+              onChangeTab={(tab) => updateSettings({ ...settings, info_pane: { ...settings.info_pane, selected_tab: tab } })}
+              onTogglePosition={() =>
+                updateSettings({
+                  ...settings,
+                  info_pane: { ...settings.info_pane, position: settings.info_pane.position === 'Right' ? 'Bottom' : 'Right' },
+                })
+              }
+              onResizeWidth={(w, commit) => {
+                const next = { ...settings, info_pane: { ...settings.info_pane, width_px: w } };
+                setSettings(next);
+                if (commit) api.saveSettings(next);
+              }}
+              onResizeHeight={(h, commit) => {
+                const next = { ...settings, info_pane: { ...settings.info_pane, height_px: h } };
+                setSettings(next);
+                if (commit) api.saveSettings(next);
+              }}
+              onToggleTag={async (fp, uid) => {
+                const entry = getSearchableEntries(activePane).find((e) => e.path === fp);
+                if (!entry) return;
+                const next = entry.tags.includes(uid) ? entry.tags.filter((x) => x !== uid) : [...entry.tags, uid];
+                await api.setFileTags([fp], next);
+                refreshActivePane();
+              }}
+              onRotateRight={async (fp) => {
+                await api.rotateImages([fp], false);
+                refreshActivePane();
+              }}
+            />
           </div>
         </div>
-
-        <InfoPane
-          settings={settings}
-          selectedEntry={selectedEntryForInfo}
-          onChangeTab={(tab) => updateSettings({ ...settings, info_pane: { ...settings.info_pane, selected_tab: tab } })}
-          onTogglePosition={() =>
-            updateSettings({
-              ...settings,
-              info_pane: { ...settings.info_pane, position: settings.info_pane.position === 'Right' ? 'Bottom' : 'Right' },
-            })
-          }
-          onResizeWidth={(w, commit) => {
-            const next = { ...settings, info_pane: { ...settings.info_pane, width_px: w } };
-            setSettings(next);
-            if (commit) api.saveSettings(next);
-          }}
-          onResizeHeight={(h, commit) => {
-            const next = { ...settings, info_pane: { ...settings.info_pane, height_px: h } };
-            setSettings(next);
-            if (commit) api.saveSettings(next);
-          }}
-          onToggleTag={async (fp, uid) => {
-            const entry = getSearchableEntries(activePane).find((e) => e.path === fp);
-            if (!entry) return;
-            const next = entry.tags.includes(uid) ? entry.tags.filter((x) => x !== uid) : [...entry.tags, uid];
-            await api.setFileTags([fp], next);
-            refreshActivePane();
-          }}
-          onRotateRight={async (fp) => {
-            await api.rotateImages([fp], false);
-            refreshActivePane();
-          }}
-        />
 
         {showShelfPane && (
           <div style={{ width: 240, background: 'var(--mica-bg)', borderLeft: '1px solid var(--divider)', padding: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>

@@ -432,6 +432,25 @@ html, body, #root {
   border-radius: 2px;
 }
 
+.splitter-h {
+  height: 5px;
+  width: 100%;
+  cursor: row-resize;
+  flex-shrink: 0;
+  background: transparent;
+  position: relative;
+}
+.splitter-h:hover::after {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  top: 2px;
+  height: 2px;
+  background: var(--accent);
+  border-radius: 2px;
+}
+
 /* Central Column */
 .center-col {
   flex: 1;

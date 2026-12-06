@@ -94,20 +94,20 @@ export const InfoPane: React.FC<Props> = ({
   return (
     <>
       <div
-        className="splitter-v"
-        style={isBottom ? { height: 5, width: '100%', cursor: 'row-resize' } : undefined}
+        className={isBottom ? 'splitter-h' : 'splitter-v'}
         onMouseDown={startResize}
       />
       <div
         style={{
-          width: isBottom ? '100%' : settings.info_pane.width_px,
-          height: isBottom ? settings.info_pane.height_px : '100%',
+          width: isBottom ? '100%' : Math.min(520, Math.max(220, settings.info_pane.width_px)),
+          height: isBottom ? Math.min(420, Math.max(150, settings.info_pane.height_px)) : '100%',
           background: 'var(--mica-bg)',
           padding: 12,
           display: 'flex',
           flexDirection: 'column',
           flexShrink: 0,
           overflow: 'hidden',
+          borderRadius: isBottom ? 6 : 0,
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>

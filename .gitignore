@@ -1,0 +1,9 @@
+target/
+dist-release/
+ui-tauri/node_modules/
+ui-tauri/dist/
+crates/files-tauri/gen/
+**/*.pdb
+*.log
+.DS_Store
+Thumbs.db

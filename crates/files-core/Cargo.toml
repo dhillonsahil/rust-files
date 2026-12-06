@@ -1,0 +1,21 @@
+[package]
+name = "files-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+regex.workspace = true
+md-5 = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
+crc32fast = "1.4"
+zip = { version = "2.2", default-features = false, features = ["deflate", "bzip2", "zstd", "aes-crypto"] }
+sevenz-rust = { version = "0.6", features = ["aes256"] }
+tar = "0.4"
+flate2 = "1.0"
+directories = "6.0"
+rusqlite = { version = "0.33", features = ["bundled"] }

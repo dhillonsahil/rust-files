@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/files-core",
+    "crates/files-win32",
+    "crates/files-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+rayon = "1.10"
+regex = "1.11"
+uuid = { version = "1.11", features = ["v4"] }
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

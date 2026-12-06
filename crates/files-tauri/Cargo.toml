@@ -1,0 +1,21 @@
+[package]
+name = "files-tauri"
+version.workspace = true
+edition.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+files-core = { path = "../files-core" }
+files-win32 = { path = "../files-win32" }
+tauri = { version = "2", features = [] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+image = "0.25"
+rfd = "0.15"
+raw-window-handle = "0.6"
+urlencoding = "2.1"
+base64 = "0.22"

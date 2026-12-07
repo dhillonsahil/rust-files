@@ -18,6 +18,7 @@ import type {
   PropertiesPayload,
   SavedSession,
   SearchScope,
+  ShellMenuSessionDto,
   WslDistroInfo,
 } from './types';
 
@@ -131,6 +132,12 @@ export const api = {
   openInExplorer: (path: string) => invoke<void>('open_in_explorer_cmd', { path }),
   openClassicProperties: (path: string) => invoke<void>('open_classic_properties_cmd', { path }),
   showNativeShellMenu: (path: string) => invoke<void>('show_native_shell_menu_cmd', { path }),
+  queryShellContextMenu: (paths: string[], isBackground: boolean) =>
+    invoke<ShellMenuSessionDto>('query_shell_context_menu_cmd', { paths, isBackground }),
+  invokeShellMenuItem: (sessionId: number, cmdId: number) =>
+    invoke<void>('invoke_shell_menu_item_cmd', { sessionId, cmdId }),
+  closeShellMenuSession: (sessionId: number) =>
+    invoke<void>('close_shell_menu_session_cmd', { sessionId }),
   ejectDrive: (path: string) => invoke<void>('eject_drive_cmd', { path }),
   openStorageSense: () => invoke<void>('open_storage_sense_cmd'),
   spawnNewWindow: (path: string | null) => invoke<void>('spawn_new_window_cmd', { path }),

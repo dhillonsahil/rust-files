@@ -105,6 +105,27 @@ mod tests {
         let extracted = std::fs::read_to_string(out_dir.join("src").join("hello.txt")).unwrap();
         assert_eq!(extracted, "Hello FilesRS world!");
 
+        let sz_path = tmp.join("test.7z");
+        create_archive(
+            &[src_dir.clone()],
+            &sz_path,
+            ArchiveFormat::SevenZip,
+            CompressionLevel::Normal,
+            "",
+            |_, _, _| {},
+        )
+        .unwrap();
+        let out_7z = tmp.join("out7z");
+        let mut updates = Vec::new();
+        extract_archive(&sz_path, &out_7z, "", |done, tot, _| {
+            updates.push((done, tot));
+        })
+        .unwrap();
+        let ext_7z = std::fs::read_to_string(out_7z.join("src").join("hello.txt")).unwrap();
+        assert_eq!(ext_7z, "Hello FilesRS world!");
+        assert!(updates.len() >= 2);
+        assert_eq!(updates.last().unwrap().0, updates.last().unwrap().1);
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

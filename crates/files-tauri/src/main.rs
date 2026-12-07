@@ -9,16 +9,24 @@ use files_win32::*;
 mod platform_linux;
 #[cfg(not(windows))]
 use platform_linux::*;
-use image::ImageFormat;
+use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::{ExtendedColorType, ImageEncoder, ImageFormat};
 #[cfg(windows)]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use tauri::{Emitter, Manager, State};
+
+#[derive(Clone)]
+struct CachedThumb {
+    content_type: &'static str,
+    bytes: Vec<u8>,
+}
 
 struct AppState {
     settings: Mutex<AppSettings>,
@@ -29,7 +37,7 @@ struct AppState {
     search_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     op_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     #[allow(dead_code)]
-    thumb_cache: Arc<RwLock<HashMap<String, Vec<u8>>>>,
+    thumb_cache: Arc<RwLock<HashMap<String, CachedThumb>>>,
     hwnd_raw: Mutex<isize>,
 }
 
@@ -44,12 +52,47 @@ fn normalize_win_path(p: &Path) -> PathBuf {
     }
 }
 
+/// LIFO thumbnail worker pool: newest visible items run first when navigating or scrolling fast.
 fn enqueue_thumb_work(job: Box<dyn FnOnce() + Send>) {
+    static POOL: OnceLock<Arc<(Mutex<VecDeque<Box<dyn FnOnce() + Send>>>, Condvar)>> = OnceLock::new();
+    let queue = POOL.get_or_init(|| {
+        let q = Arc::new((Mutex::new(VecDeque::<Box<dyn FnOnce() + Send>>::new()), Condvar::new()));
+        for _ in 0..8 {
+            let qc = Arc::clone(&q);
+            std::thread::spawn(move || loop {
+                let next = {
+                    let mut lock = match qc.0.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    while lock.is_empty() {
+                        lock = match qc.1.wait(lock) {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                    }
+                    lock.pop_back()
+                };
+                if let Some(f) = next {
+                    f();
+                }
+            });
+        }
+        q
+    });
+    if let Ok(mut lock) = queue.0.lock() {
+        lock.push_back(job);
+        queue.1.notify_one();
+    }
+}
+
+/// Separate FIFO pool for video/audio/PDF media streaming so large previews never stall thumbnails.
+fn enqueue_media_work(job: Box<dyn FnOnce() + Send>) {
     static POOL: OnceLock<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>> = OnceLock::new();
     let tx = POOL.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
         let rx = Arc::new(Mutex::new(rx));
-        for _ in 0..6 {
+        for _ in 0..4 {
             let r = Arc::clone(&rx);
             std::thread::spawn(move || loop {
                 let next = {
@@ -1205,15 +1248,17 @@ fn compress_archive_cmd(
             status: "InProgress".into(),
             error: None,
         });
+        let started = std::time::Instant::now();
         match create_archive(&srcs, &out, format, level, &password, |done, tot, item| {
             let frac = if tot == 0 { 1.0 } else { done as f32 / tot as f32 };
+            let elapsed = started.elapsed().as_secs_f64().max(0.05);
             let _ = app_handle.emit("task-update", TaskProgressPayload {
                 task_id: tid.clone(),
                 kind: "Archive".into(),
                 title: title.clone(),
                 subtitle: item.to_string(),
                 progress: frac.clamp(0.0, 1.0),
-                speed_bps: 0.0,
+                speed_bps: if tot > 100 { done as f64 / elapsed } else { 0.0 },
                 status: "InProgress".into(),
                 error: None,
             });
@@ -1284,15 +1329,17 @@ fn extract_archive_cmd(
             status: "InProgress".into(),
             error: None,
         });
+        let started = std::time::Instant::now();
         match extract_archive(&arch, &dest, &password, |done, tot, item| {
             let frac = if tot == 0 { 1.0 } else { done as f32 / tot as f32 };
+            let elapsed = started.elapsed().as_secs_f64().max(0.05);
             let _ = app_handle.emit("task-update", TaskProgressPayload {
                 task_id: tid.clone(),
                 kind: "Extract".into(),
                 title: title.clone(),
                 subtitle: item.to_string(),
                 progress: frac.clamp(0.0, 1.0),
-                speed_bps: 0.0,
+                speed_bps: if tot > 100 { done as f64 / elapsed } else { 0.0 },
                 status: "InProgress".into(),
                 error: None,
             });
@@ -1507,6 +1554,34 @@ fn show_native_shell_menu_cmd(state: State<'_, AppState>, path: String) -> Resul
 }
 
 #[tauri::command]
+async fn query_shell_context_menu_cmd(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+    is_background: bool,
+) -> Result<ShellMenuSessionDto, String> {
+    let hwnd = *state.hwnd_raw.lock().unwrap_or_else(|e| e.into_inner());
+    let norm: Vec<PathBuf> = paths
+        .into_iter()
+        .map(|s| normalize_win_path(Path::new(&s)))
+        .collect();
+    tauri::async_runtime::spawn_blocking(move || query_shell_context_menu(hwnd, &norm, is_background))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn invoke_shell_menu_item_cmd(session_id: u64, cmd_id: u32) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || invoke_shell_menu_item(session_id, cmd_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn close_shell_menu_session_cmd(session_id: u64) {
+    close_shell_menu_session(session_id);
+}
+
+#[tauri::command]
 fn eject_drive_cmd(path: String) -> Result<(), String> {
     eject_removable_drive(Path::new(&path))
 }
@@ -1666,18 +1741,55 @@ fn parse_query_params(uri: &str) -> HashMap<String, String> {
     out
 }
 
-fn encode_rgba_to_png(w: u32, h: u32, rgba: Vec<u8>) -> Option<Vec<u8>> {
-    let img = image::RgbaImage::from_raw(w, h, rgba)?;
-    let mut buf = Vec::new();
-    img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png).ok()?;
-    Some(buf)
+fn encode_thumb_fast(w: u32, h: u32, rgba: Vec<u8>, allow_jpeg: bool) -> Option<(&'static str, Vec<u8>)> {
+    if w == 0 || h == 0 || rgba.len() != (w as usize) * (h as usize) * 4 {
+        return None;
+    }
+    if allow_jpeg && rgba.chunks_exact(4).all(|c| c[3] >= 252) {
+        let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+        for c in rgba.chunks_exact(4) {
+            rgb.push(c[0]);
+            rgb.push(c[1]);
+            rgb.push(c[2]);
+        }
+        let mut buf = Vec::with_capacity(8192);
+        let enc = JpegEncoder::new_with_quality(&mut buf, 84);
+        if enc.write_image(&rgb, w, h, ExtendedColorType::Rgb8).is_ok() {
+            return Some(("image/jpeg", buf));
+        }
+    }
+    let mut buf = Vec::with_capacity(8192);
+    let enc = PngEncoder::new_with_quality(&mut buf, CompressionType::Fast, FilterType::NoFilter);
+    enc.write_image(&rgba, w, h, ExtendedColorType::Rgba8).ok()?;
+    Some(("image/png", buf))
+}
+
+fn thumb_cache_key(path: &str, size: i32, is_dir: bool) -> String {
+    if size < 48 {
+        let p = Path::new(path);
+        let is_drive_root = path.len() <= 3 && path.as_bytes().get(1) == Some(&b':');
+        if !is_drive_root {
+            if is_dir {
+                return format!("ext:{size}:1");
+            }
+            let ext = p
+                .extension()
+                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            let unique_icon = matches!(ext.as_str(), "exe" | "lnk" | "ico" | "cur" | "url" | "scr" | "appref-ms");
+            if !unique_icon && !ext.is_empty() {
+                return format!("ext:{size}:0:{ext}");
+            }
+        }
+    }
+    format!("{size}:{is_dir}:{path}")
 }
 
 fn main() {
     let settings = AppSettings::load();
     let tags_db = TagsDb::open().ok();
     let recents_db = RecentsDb::open().ok();
-    let thumb_cache: Arc<RwLock<HashMap<String, Vec<u8>>>> = Arc::new(RwLock::new(HashMap::new()));
+    let thumb_cache: Arc<RwLock<HashMap<String, CachedThumb>>> = Arc::new(RwLock::new(HashMap::new()));
     let cache_for_proto = Arc::clone(&thumb_cache);
 
     tauri::Builder::default()
@@ -1698,16 +1810,16 @@ fn main() {
             let path = params.get("path").cloned().unwrap_or_default();
             let size: i32 = params.get("size").and_then(|s| s.parse().ok()).unwrap_or(64);
             let is_dir = params.get("dir").map(|s| s == "1").unwrap_or(false);
-            let cache_key = format!("{size}:{is_dir}:{path}");
+            let cache_key = thumb_cache_key(&path, size, is_dir);
 
             if let Ok(guard) = cache_for_proto.read() {
-                if let Some(bytes) = guard.get(&cache_key) {
+                if let Some(entry) = guard.get(&cache_key) {
                     let resp = tauri::http::Response::builder()
                         .status(200)
-                        .header("Content-Type", "image/png")
+                        .header("Content-Type", entry.content_type)
                         .header("Access-Control-Allow-Origin", "*")
-                        .header("Cache-Control", "max-age=300")
-                        .body(bytes.clone())
+                        .header("Cache-Control", "public, max-age=3600")
+                        .body(entry.bytes.clone())
                         .unwrap_or_default();
                     responder.respond(resp);
                     return;
@@ -1716,6 +1828,20 @@ fn main() {
 
             let cache_write = Arc::clone(&cache_for_proto);
             enqueue_thumb_work(Box::new(move || {
+                // Re-check cache in case another worker populated the shared extension icon while queued.
+                if let Ok(guard) = cache_write.read() {
+                    if let Some(entry) = guard.get(&cache_key) {
+                        let resp = tauri::http::Response::builder()
+                            .status(200)
+                            .header("Content-Type", entry.content_type)
+                            .header("Access-Control-Allow-Origin", "*")
+                            .header("Cache-Control", "public, max-age=3600")
+                            .body(entry.bytes.clone())
+                            .unwrap_or_default();
+                        responder.respond(resp);
+                        return;
+                    }
+                }
                 let p = Path::new(&path);
                 let img = if p.exists() && size >= 48 {
                     extract_shell_thumbnail(p, size, false)
@@ -1724,18 +1850,19 @@ fn main() {
                     extract_shell_icon(&path, is_dir, size >= 48)
                 };
                 if let Some(rgba) = img {
-                    if let Some(png_bytes) = encode_rgba_to_png(rgba.width, rgba.height, rgba.rgba) {
+                    if let Some((ct, encoded)) = encode_thumb_fast(rgba.width, rgba.height, rgba.rgba, size >= 48) {
                         if let Ok(mut w) = cache_write.write() {
-                            if w.len() > 2500 {
+                            if w.len() > 6000 {
                                 w.clear();
                             }
-                            w.insert(cache_key, png_bytes.clone());
+                            w.insert(cache_key, CachedThumb { content_type: ct, bytes: encoded.clone() });
                         }
                         let resp = tauri::http::Response::builder()
                             .status(200)
-                            .header("Content-Type", "image/png")
+                            .header("Content-Type", ct)
                             .header("Access-Control-Allow-Origin", "*")
-                            .body(png_bytes)
+                            .header("Cache-Control", "public, max-age=3600")
+                            .body(encoded)
                             .unwrap_or_default();
                         responder.respond(resp);
                         return;
@@ -1758,7 +1885,7 @@ fn main() {
                 .and_then(|v| v.to_str().ok())
                 .map(|s| s.to_string());
 
-            enqueue_thumb_work(Box::new(move || {
+            enqueue_media_work(Box::new(move || {
                 let p = PathBuf::from(&path_str);
                 let Ok(mut file) = std::fs::File::open(&p) else {
                     let resp = tauri::http::Response::builder()
@@ -1876,6 +2003,9 @@ fn main() {
             open_in_explorer_cmd,
             open_classic_properties_cmd,
             show_native_shell_menu_cmd,
+            query_shell_context_menu_cmd,
+            invoke_shell_menu_item_cmd,
+            close_shell_menu_session_cmd,
             eject_drive_cmd,
             open_storage_sense_cmd,
             spawn_new_window_cmd,

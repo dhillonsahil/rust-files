@@ -75,23 +75,31 @@ export const FileViews: React.FC<Props> = ({
   const [dropHoverPath, setDropHoverPath] = useState<string | null>(null);
   const [marquee, setMarquee] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
   const renameInputRef = useRef<HTMLInputElement>(null);
+  const renameMountedAtRef = useRef<number>(0);
+  const renameCommittedRef = useRef<boolean>(false);
   const containerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (pane.inlineRename) {
+      renameCommittedRef.current = false;
+      renameMountedAtRef.current = Date.now();
       setRenameText(pane.inlineRename.name);
-      setTimeout(() => {
+      const focusRename = () => {
         const el = renameInputRef.current;
         if (!el) return;
         el.focus();
         const dot = pane.inlineRename!.name.lastIndexOf('.');
-        const isDir = pane.entries.find((e) => e.path === pane.inlineRename!.path)?.kind === 'Folder';
+        const allEntries = pane.entries.length > 0 ? pane.entries : pane.millerColumns.flatMap((c) => c.entries);
+        const match = allEntries.find((e) => e.path === pane.inlineRename!.path)
+          ?? pane.millerColumns.flatMap((c) => c.entries).find((e) => e.path === pane.inlineRename!.path);
+        const isDir = match ? isDirEntry(match) : false;
         if (!isDir && dot > 0) {
           el.setSelectionRange(0, dot);
         } else {
           el.select();
         }
-      }, 15);
+      };
+      requestAnimationFrame(() => setTimeout(focusRename, 35));
     }
   }, [pane.inlineRename?.path]);
 
@@ -103,6 +111,7 @@ export const FileViews: React.FC<Props> = ({
   const handleEntryClick = (e: React.MouseEvent, entry: FileEntry, fromCheckbox = false) => {
     e.stopPropagation();
     onActivatePane();
+    if (pane.inlineRename?.path === entry.path) return;
     if (fromCheckbox || e.ctrlKey || e.metaKey) {
       const next = pane.selected.includes(entry.path)
         ? pane.selected.filter((p) => p !== entry.path)
@@ -296,20 +305,7 @@ export const FileViews: React.FC<Props> = ({
                         </div>
                       )}
                       <ShellIcon path={entry.path} size={16} isDir={isDir} />
-                      {isInline ? (
-                        <input
-                          ref={renameInputRef}
-                          value={renameText}
-                          onChange={(e) => setRenameText(e.target.value)}
-                          onClick={(e) => e.stopPropagation()}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') onCommitInlineRename(entry.path, renameText);
-                            else if (e.key === 'Escape') onCancelInlineRename();
-                          }}
-                          onBlur={() => onCancelInlineRename()}
-                          style={{ width: '100%', fontSize: 12.5, padding: '1px 4px', border: '1px solid var(--accent)', borderRadius: 4 }}
-                        />
-                      ) : (
+                      {isInline ? renderInlineInput(entry) : (
                         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12.5 }}>
                           {displayEntryName(entry, showExt)}
                         </span>
@@ -417,17 +413,47 @@ export const FileViews: React.FC<Props> = ({
     window.addEventListener('mouseup', onUp);
   };
 
+  const commitInline = (entry: FileEntry) => {
+    if (renameCommittedRef.current) return;
+    renameCommittedRef.current = true;
+    const trimmed = renameText.trim();
+    if (!trimmed || trimmed === entry.name) {
+      onCancelInlineRename();
+      return;
+    }
+    onCommitInlineRename(entry.path, trimmed);
+  };
+
   const renderInlineInput = (entry: FileEntry) => (
     <input
       ref={renameInputRef}
+      autoFocus
       value={renameText}
       onChange={(e) => setRenameText(e.target.value)}
+      onMouseDown={(e) => e.stopPropagation()}
+      onPointerDown={(e) => e.stopPropagation()}
       onClick={(e) => e.stopPropagation()}
+      onDoubleClick={(e) => e.stopPropagation()}
+      onDragStart={(e) => { e.preventDefault(); e.stopPropagation(); }}
       onKeyDown={(e) => {
-        if (e.key === 'Enter') onCommitInlineRename(entry.path, renameText);
-        else if (e.key === 'Escape') onCancelInlineRename();
+        e.stopPropagation();
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          commitInline(entry);
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          renameCommittedRef.current = true;
+          onCancelInlineRename();
+        }
       }}
-      onBlur={() => onCancelInlineRename()}
+      onBlur={() => {
+        if (renameCommittedRef.current) return;
+        if (Date.now() - renameMountedAtRef.current < 160) {
+          setTimeout(() => renameInputRef.current?.focus(), 0);
+          return;
+        }
+        commitInline(entry);
+      }}
       style={{
         width: '100%',
         fontSize: 12.5,
@@ -436,6 +462,7 @@ export const FileViews: React.FC<Props> = ({
         borderRadius: 4,
         background: 'var(--surface-bg)',
         color: 'var(--text-primary)',
+        outline: 'none',
       }}
     />
   );
@@ -718,11 +745,12 @@ export const FileViews: React.FC<Props> = ({
             const isSel = pane.selected.includes(entry.path);
             const isCut = cutPaths.includes(entry.path);
             const isDir = isDirEntry(entry);
+            const isInline = pane.inlineRename?.path === entry.path;
             return (
               <div
                 key={entry.path}
                 data-entry-path={entry.path}
-                draggable
+                draggable={!isInline}
                 onDragStart={(e) => startDrag(e, entry)}
                 onDragEnd={clearDragPaths}
                 onDragOver={(e) => { if (isDir) { e.preventDefault(); e.stopPropagation(); setDropHoverPath(entry.path); } }}
@@ -748,9 +776,11 @@ export const FileViews: React.FC<Props> = ({
               >
                 <ShellIcon path={entry.path} size={36} isDir={isDir} />
                 <div style={{ flex: 1, minWidth: 0 }}>
-                  <div style={{ fontWeight: 500, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                    {displayEntryName(entry, showExt)}
-                  </div>
+                  {isInline ? renderInlineInput(entry) : (
+                    <div style={{ fontWeight: 500, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                      {displayEntryName(entry, showExt)}
+                    </div>
+                  )}
                   <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
                     {entry.type_name}{entry.size_bytes !== null ? ` · ${formatSize(entry.size_bytes, settings.folders.size_unit_format)}` : ''}
                   </div>

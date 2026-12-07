@@ -9,7 +9,7 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUn
 use windows::Win32::UI::Shell::{
     IShellItemImageFactory, SHCreateItemFromParsingName, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
     SHGFI_SMALLICON, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SIIGBF_BIGGERSIZEOK,
-    SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
+    SIIGBF_INCACHEONLY, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
 use windows::core::PCWSTR;
@@ -68,16 +68,20 @@ pub fn extract_shell_thumbnail(path: &Path, target_px: i32, thumbnail_only: bool
         return None;
     };
 
-    let flags = if thumbnail_only {
-        SIIGBF_RESIZETOFIT | SIIGBF_THUMBNAILONLY
-    } else {
-        SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK
-    };
     let size = SIZE {
         cx: target_px,
         cy: target_px,
     };
-    let hbmp = unsafe { factory.GetImage(size, flags) };
+    // Try Windows Explorer's in-memory/disk thumbcache first (~0.2ms hit) before decoding.
+    let mut hbmp = unsafe { factory.GetImage(size, SIIGBF_RESIZETOFIT | SIIGBF_INCACHEONLY) };
+    if !matches!(&hbmp, Ok(b) if !b.is_invalid()) {
+        let flags = if thumbnail_only {
+            SIIGBF_RESIZETOFIT | SIIGBF_THUMBNAILONLY
+        } else {
+            SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK
+        };
+        hbmp = unsafe { factory.GetImage(size, flags) };
+    }
     let result = match hbmp {
         Ok(bmp) if !bmp.is_invalid() => {
             let img = hbitmap_to_rgba(bmp);
@@ -113,7 +117,7 @@ fn hicon_to_rgba(hicon: HICON) -> Option<RgbaImage> {
     img
 }
 
-fn hbitmap_to_rgba(hbm: HBITMAP) -> Option<RgbaImage> {
+pub fn hbitmap_to_rgba(hbm: HBITMAP) -> Option<RgbaImage> {
     let mut bmp = BITMAP::default();
     let got = unsafe {
         GetObjectW(

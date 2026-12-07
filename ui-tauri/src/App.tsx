@@ -406,6 +406,12 @@ export const App: React.FC = () => {
       const card = ev.payload;
       setStatusCards((prev) => {
         const idx = prev.findIndex((c) => c.taskId === card.taskId);
+        const prevStatus = idx >= 0 ? prev[idx].status : null;
+        if (card.status === 'Failed' && prevStatus !== 'Failed') {
+          showToast(card.error ? `${card.title}: ${card.error}` : `${card.title} failed`);
+        } else if (card.status === 'Success' && prevStatus === 'InProgress' && (card.kind === 'Extract' || card.kind === 'Archive')) {
+          showToast(`${card.title} complete`);
+        }
         if (idx >= 0) {
           const copy = [...prev];
           copy[idx] = card;
@@ -1328,10 +1334,13 @@ export const App: React.FC = () => {
                       }}
                       onCommitInlineRename={async (oldPath, newName) => {
                         updateActivePane((cur) => ({ ...cur, inlineRename: null }));
-                        if (newName.trim()) {
+                        const trimmed = newName.trim();
+                        if (trimmed) {
                           try {
-                            await api.renameItem(oldPath, newName.trim());
+                            const renamed = await api.renameItem(oldPath, trimmed);
+                            updateActivePane((cur) => ({ ...cur, selected: [renamed], anchorPath: renamed }));
                             refreshActivePane();
+                            updateHistoryFlags();
                           } catch (e) {
                             showToast(String(e));
                           }

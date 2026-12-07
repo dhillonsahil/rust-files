@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Archive,
   ChevronRight,
@@ -31,12 +31,228 @@ import {
   FileEntry,
   LayoutMode,
   PaneLocation,
+  ShellMenuItemDto,
   SortOption,
   isArchiveExt,
   isDirEntry,
   isImageExt,
 } from '../types';
 import type { HomeCtxTarget } from './HomePage';
+
+const REDUNDANT_SHELL_VERBS = new Set([
+  'open',
+  'opennewtab',
+  'opennewwindow',
+  'opennewprocess',
+  'explore',
+  'cut',
+  'copy',
+  'paste',
+  'pastelink',
+  'link',
+  'delete',
+  'rename',
+  'properties',
+  'find',
+  'openas',
+  'runas',
+  'pintohome',
+  'copyaspath',
+  'eject',
+]);
+
+const REDUNDANT_SHELL_LABELS = new Set([
+  'open',
+  'open in new tab',
+  'open in new window',
+  'open in new process',
+  'open in terminal',
+  'cut',
+  'copy',
+  'paste',
+  'paste shortcut',
+  'create shortcut',
+  'delete',
+  'rename',
+  'properties',
+  'open with',
+  'open with...',
+  'run as administrator',
+  'copy as path',
+  'pin to quick access',
+  'unpin from quick access',
+  'refresh',
+  'view',
+  'sort by',
+  'group by',
+  'new',
+  'eject',
+  'show more options',
+]);
+
+function filterShellItems(items: ShellMenuItemDto[]): ShellMenuItemDto[] {
+  const filtered: ShellMenuItemDto[] = [];
+  for (const item of items) {
+    if (item.isSeparator) {
+      if (filtered.length > 0 && !filtered[filtered.length - 1].isSeparator) {
+        filtered.push(item);
+      }
+      continue;
+    }
+    const verb = item.verb.trim().toLowerCase();
+    const label = item.label.trim().toLowerCase();
+    if (REDUNDANT_SHELL_VERBS.has(verb) || REDUNDANT_SHELL_LABELS.has(label)) {
+      continue;
+    }
+    filtered.push({
+      ...item,
+      children: item.children.length > 0 ? filterShellItems(item.children) : [],
+    });
+  }
+  while (filtered.length > 0 && filtered[filtered.length - 1].isSeparator) {
+    filtered.pop();
+  }
+  while (filtered.length > 0 && filtered[0].isSeparator) {
+    filtered.shift();
+  }
+  return filtered;
+}
+
+function useNativeShellItems(paths: string[], isBackground: boolean) {
+  const [sessionId, setSessionId] = useState<number>(0);
+  const [items, setItems] = useState<ShellMenuItemDto[]>([]);
+  const key = `${isBackground ? 'bg' : 'it'}:${paths.join('|')}`;
+
+  useEffect(() => {
+    let cancelled = false;
+    let activeSid = 0;
+    setItems([]);
+    setSessionId(0);
+    if (paths.length === 0 || !paths[0]) return;
+
+    api.queryShellContextMenu(paths, isBackground)
+      .then((res) => {
+        if (cancelled) {
+          if (res.sessionId > 0) api.closeShellMenuSession(res.sessionId).catch(() => {});
+          return;
+        }
+        activeSid = res.sessionId;
+        setSessionId(res.sessionId);
+        setItems(filterShellItems(res.items));
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+      if (activeSid > 0) {
+        api.closeShellMenuSession(activeSid).catch(() => {});
+      }
+    };
+  }, [key]);
+
+  return { sessionId, items };
+}
+
+const ShellMenuSection: React.FC<{
+  items: ShellMenuItemDto[];
+  sessionId: number;
+  flipSubLeft: boolean;
+  onClose: () => void;
+}> = ({ items, sessionId, flipSubLeft, onClose }) => {
+  const [openSubId, setOpenSubId] = useState<string | null>(null);
+  if (items.length === 0) return null;
+
+  const invokeItem = (item: ShellMenuItemDto) => {
+    if (item.disabled || item.id <= 0) return;
+    api.invokeShellMenuItem(sessionId, item.id).catch(() => {});
+    onClose();
+  };
+
+  return (
+    <>
+      <div className="menu-divider" />
+      {items.map((item, idx) => {
+        if (item.isSeparator) {
+          return <div key={`sep-${idx}`} className="menu-divider" />;
+        }
+        const itemKey = `${item.id}-${item.label}-${idx}`;
+        const hasChildren = item.children.length > 0;
+        return (
+          <div
+            key={itemKey}
+            style={{ position: 'relative' }}
+            onMouseEnter={() => hasChildren && setOpenSubId(itemKey)}
+            onMouseLeave={() => hasChildren && setOpenSubId(null)}
+          >
+            <button
+              className="menu-row"
+              disabled={item.disabled}
+              style={{ opacity: item.disabled ? 0.45 : 1 }}
+              onClick={() => {
+                if (!hasChildren) invokeItem(item);
+                else if (item.id > 0) invokeItem(item);
+              }}
+            >
+              <span className="menu-row-left">
+                {item.iconDataUrl ? (
+                  <img
+                    src={item.iconDataUrl}
+                    width={15}
+                    height={15}
+                    alt=""
+                    style={{ objectFit: 'contain', flexShrink: 0 }}
+                  />
+                ) : (
+                  <MoreHorizontal size={14} color="var(--accent)" />
+                )}
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 195 }}>
+                  {item.label}
+                </span>
+              </span>
+              {hasChildren && <ChevronRight size={13} color="var(--text-tertiary)" />}
+            </button>
+            {hasChildren && openSubId === itemKey && (
+              <div
+                className="fluent-menu"
+                style={{
+                  position: 'absolute',
+                  left: flipSubLeft ? undefined : '100%',
+                  right: flipSubLeft ? '100%' : undefined,
+                  top: 0,
+                  minWidth: 195,
+                  zIndex: 1005,
+                }}
+              >
+                {item.children.map((ch, cIdx) =>
+                  ch.isSeparator ? (
+                    <div key={`csep-${cIdx}`} className="menu-divider" />
+                  ) : (
+                    <button
+                      key={`${ch.id}-${ch.label}-${cIdx}`}
+                      className="menu-row"
+                      disabled={ch.disabled}
+                      style={{ opacity: ch.disabled ? 0.45 : 1 }}
+                      onClick={() => invokeItem(ch)}
+                    >
+                      <span className="menu-row-left">
+                        {ch.iconDataUrl ? (
+                          <img src={ch.iconDataUrl} width={14} height={14} alt="" style={{ objectFit: 'contain', flexShrink: 0 }} />
+                        ) : (
+                          <span style={{ width: 14 }} />
+                        )}
+                        <span>{ch.label}</span>
+                      </span>
+                    </button>
+                  )
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </>
+  );
+};
 
 export interface ContextMenuState {
   mode: 'item' | 'background';
@@ -80,11 +296,20 @@ export const ContextMenu: React.FC<Props> = ({
   const isArchive = selectedEntries.length > 0 && selectedEntries.every((e) => e.is_archive || isArchiveExt(e.extension));
   const isImage = selectedEntries.length > 0 && selectedEntries.every((e) => isImageExt(e.extension));
   const dirForOps = menu.targetDir;
+  const isBackground = menu.mode === 'background' || selectedEntries.length === 0;
 
-  const left = Math.min(menu.x, Math.max(8, window.innerWidth - 270));
-  const top = Math.min(menu.y, Math.max(8, window.innerHeight - 440));
+  const shellTargetPaths = useMemo(
+    () => (isBackground ? (dirForOps ? [dirForOps] : []) : selectedEntries.map((e) => e.path)),
+    [isBackground, dirForOps, selectedEntries]
+  );
+  const { sessionId: shellSessionId, items: shellItems } = useNativeShellItems(shellTargetPaths, isBackground);
 
-  if (menu.mode === 'background' || selectedEntries.length === 0) {
+  const estHeight = Math.min(window.innerHeight - 16, 460 + shellItems.length * 30);
+  const left = Math.min(menu.x, Math.max(8, window.innerWidth - 275));
+  const top = Math.min(menu.y, Math.max(8, window.innerHeight - estHeight));
+  const flipSubLeft = left + 470 > window.innerWidth;
+
+  if (isBackground) {
     return (
       <div className="fluent-menu" style={{ left, top }} onClick={(e) => e.stopPropagation()}>
         <div className="menu-icon-strip">
@@ -165,6 +390,11 @@ export const ContextMenu: React.FC<Props> = ({
             <button className="menu-row" onClick={() => { onCommand('PropertiesForDir', dirForOps); onClose(); }}>
               <span className="menu-row-left"><Wrench size={14} /> Properties</span>
               <span className="menu-shortcut">Alt+Enter</span>
+            </button>
+            <ShellMenuSection items={shellItems} sessionId={shellSessionId} flipSubLeft={flipSubLeft} onClose={onClose} />
+            <div className="menu-divider" />
+            <button className="menu-row" onClick={() => { api.showNativeShellMenu(dirForOps); onClose(); }}>
+              <span className="menu-row-left"><MoreHorizontal size={14} /> Show more options</span>
             </button>
           </>
         )}
@@ -337,6 +567,8 @@ export const ContextMenu: React.FC<Props> = ({
         )}
       </div>
 
+      <ShellMenuSection items={shellItems} sessionId={shellSessionId} flipSubLeft={flipSubLeft} onClose={onClose} />
+
       {isSingle && (
         <>
           <div className="menu-divider" />
@@ -372,8 +604,16 @@ export const HomeContextMenu: React.FC<{
   onRefreshHome,
   onToast,
 }) => {
-  const left = Math.min(target.x, Math.max(8, window.innerWidth - 265));
-  const top = Math.min(target.y, Math.max(8, window.innerHeight - 360));
+  const homePaths = useMemo(
+    () => (target.kind === 'bg' ? [] : [target.path]),
+    [target.kind, target.kind === 'bg' ? '' : target.path]
+  );
+  const { sessionId: homeSessionId, items: homeShellItems } = useNativeShellItems(homePaths, false);
+
+  const estHeight = Math.min(window.innerHeight - 16, 380 + homeShellItems.length * 30);
+  const left = Math.min(target.x, Math.max(8, window.innerWidth - 270));
+  const top = Math.min(target.y, Math.max(8, window.innerHeight - estHeight));
+  const flipSubLeft = left + 460 > window.innerWidth;
 
   if (target.kind === 'bg') {
     return (
@@ -421,6 +661,7 @@ export const HomeContextMenu: React.FC<{
         <button className="menu-row" onClick={() => { onInspectProperties(target.path); onClose(); }}>
           <span className="menu-row-left"><Wrench size={14} /> Properties</span>
         </button>
+        <ShellMenuSection items={homeShellItems} sessionId={homeSessionId} flipSubLeft={flipSubLeft} onClose={onClose} />
       </div>
     );
   }
@@ -474,6 +715,7 @@ export const HomeContextMenu: React.FC<{
           <span className="menu-row-left"><HardDrive size={14} /> Storage Sense</span>
         </button>
       )}
+      <ShellMenuSection items={homeShellItems} sessionId={homeSessionId} flipSubLeft={flipSubLeft} onClose={onClose} />
       <div className="menu-divider" />
       <button className="menu-row" onClick={() => { onInspectProperties(target.path); onClose(); }}>
         <span className="menu-row-left"><Wrench size={14} /> Properties</span>

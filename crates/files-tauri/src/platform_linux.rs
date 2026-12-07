@@ -905,6 +905,23 @@ pub fn show_native_shell_context_menu(_hwnd_raw: isize, _path: &Path) -> Result<
     Ok(())
 }
 
+pub fn query_shell_context_menu(
+    _hwnd_raw: isize,
+    _paths: &[PathBuf],
+    _is_background: bool,
+) -> Result<files_core::ShellMenuSessionDto, String> {
+    Ok(files_core::ShellMenuSessionDto {
+        session_id: 0,
+        items: Vec::new(),
+    })
+}
+
+pub fn invoke_shell_menu_item(_session_id: u64, _cmd_id: u32) -> Result<(), String> {
+    Ok(())
+}
+
+pub fn close_shell_menu_session(_session_id: u64) {}
+
 pub fn eject_removable_drive(drive_root: &Path) -> Result<(), String> {
     let out = Command::new("umount")
         .arg(drive_root)

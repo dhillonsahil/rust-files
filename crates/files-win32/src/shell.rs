@@ -1,20 +1,26 @@
 use crate::enumerator::to_wide_null;
-use std::path::Path;
+use crate::icons::hbitmap_to_rgba;
+use files_core::{encode_rgba_png_data_url, ShellMenuItemDto, ShellMenuSessionDto};
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use windows::Win32::Foundation::{HWND, POINT};
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use std::sync::{mpsc, OnceLock};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    CMINVOKECOMMANDINFOEX, CMF_NORMAL, IContextMenu, IShellFolder, SEE_MASK_INVOKEIDLIST,
+    BHID_SFObject, CMF_EXPLORE, CMF_NORMAL, CMINVOKECOMMANDINFOEX, GCS_VERBW, IContextMenu,
+    IContextMenu2, IShellFolder, IShellItem, SEE_MASK_INVOKEIDLIST, SEE_MASK_UNICODE,
     SHBindToParent, SHCreateItemFromParsingName, SHELLEXECUTEINFOW, SHGetIDListFromObject,
-    ShellExecuteExW, ShellExecuteW, IShellItem,
+    ShellExecuteExW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreatePopupMenu, DestroyMenu, GetCursorPos, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE,
-    SPIF_UPDATEINIFILE, SW_SHOWNORMAL, SystemParametersInfoW, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenuEx,
+    CreatePopupMenu, DestroyMenu, GetCursorPos, GetMenuItemCount, GetMenuItemInfoW, HMENU,
+    MENUITEMINFOW, MFS_DISABLED, MFT_SEPARATOR, MIIM_BITMAP, MIIM_FTYPE, MIIM_ID, MIIM_STATE,
+    MIIM_STRING, MIIM_SUBMENU, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
+    SW_SHOWNORMAL, SystemParametersInfoW, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
+    WM_INITMENUPOPUP,
 };
-use windows::core::{PCSTR, PCWSTR};
+use windows::core::{Interface, PCSTR, PCWSTR, PSTR, PWSTR};
 
 pub fn open_item_with_shell(path: &Path) -> Result<(), String> {
     let verb = to_wide_null("open");
@@ -316,8 +322,396 @@ pub fn show_native_shell_context_menu(hwnd_raw: isize, path: &Path) -> Result<()
             let _ = ctx_menu.InvokeCommand(&info as *const _ as *const _);
         }
         let _ = DestroyMenu(hmenu);
-        windows::Win32::System::Com::CoTaskMemFree(Some(pidl as *const _));
+        CoTaskMemFree(Some(pidl as *const _));
         CoUninitialize();
     }
     Ok(())
+}
+
+enum ShellMenuWorkerCmd {
+    Query {
+        hwnd_raw: isize,
+        paths: Vec<PathBuf>,
+        is_background: bool,
+        reply: mpsc::Sender<Result<ShellMenuSessionDto, String>>,
+    },
+    Invoke {
+        session_id: u64,
+        cmd_id: u32,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
+    Close {
+        session_id: u64,
+    },
+}
+
+struct ActiveShellMenu {
+    session_id: u64,
+    ctx_menu: IContextMenu,
+    hmenu: HMENU,
+    hwnd: HWND,
+    work_dir: String,
+}
+
+impl Drop for ActiveShellMenu {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyMenu(self.hmenu);
+        }
+    }
+}
+
+fn shell_menu_worker() -> &'static mpsc::Sender<ShellMenuWorkerCmd> {
+    static WORKER: OnceLock<mpsc::Sender<ShellMenuWorkerCmd>> = OnceLock::new();
+    WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<ShellMenuWorkerCmd>();
+        std::thread::spawn(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            let mut active: Option<ActiveShellMenu> = None;
+            let mut next_id: u64 = 1;
+
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    ShellMenuWorkerCmd::Query {
+                        hwnd_raw,
+                        paths,
+                        is_background,
+                        reply,
+                    } => {
+                        active = None;
+                        let sid = next_id;
+                        next_id += 1;
+                        let res = unsafe {
+                            build_shell_menu_on_sta(hwnd_raw, &paths, is_background, sid)
+                        };
+                        match res {
+                            Ok((session, dto)) => {
+                                active = Some(session);
+                                let _ = reply.send(Ok(dto));
+                            }
+                            Err(e) => {
+                                let _ = reply.send(Err(e));
+                            }
+                        }
+                    }
+                    ShellMenuWorkerCmd::Invoke {
+                        session_id,
+                        cmd_id,
+                        reply,
+                    } => {
+                        let res = if let Some(sess) = active.as_ref() {
+                            if sess.session_id == session_id {
+                                unsafe { invoke_session_cmd(sess, cmd_id) }
+                            } else {
+                                Err("Shell menu session expired".into())
+                            }
+                        } else {
+                            Err("No active shell menu session".into())
+                        };
+                        active = None;
+                        let _ = reply.send(res);
+                    }
+                    ShellMenuWorkerCmd::Close { session_id } => {
+                        if active.as_ref().map(|s| s.session_id == session_id).unwrap_or(false) {
+                            active = None;
+                        }
+                    }
+                }
+            }
+
+            drop(active);
+            unsafe {
+                CoUninitialize();
+            }
+        });
+        tx
+    })
+}
+
+fn clean_menu_label(raw: &str) -> String {
+    let main = raw.split('\t').next().unwrap_or(raw);
+    let mut out = String::with_capacity(main.len());
+    let mut chars = main.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '&' {
+            if chars.peek() == Some(&'&') {
+                out.push('&');
+                let _ = chars.next();
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out.trim().to_string()
+}
+
+unsafe fn query_verb_string(ctx_menu: &IContextMenu, cmd_id: u32) -> String {
+    if cmd_id == 0 || cmd_id > 0x7FFF {
+        return String::new();
+    }
+    let mut buf = [0u16; 128];
+    let ok = unsafe {
+        ctx_menu
+            .GetCommandString(
+                (cmd_id - 1) as usize,
+                GCS_VERBW,
+                None,
+                PSTR(buf.as_mut_ptr() as *mut u8),
+                buf.len() as u32,
+            )
+            .is_ok()
+    };
+    if !ok {
+        return String::new();
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len]).to_ascii_lowercase()
+}
+
+unsafe fn extract_hmenu_items(
+    ctx_menu: &IContextMenu,
+    cm2: Option<&IContextMenu2>,
+    hmenu: HMENU,
+    depth: u8,
+) -> Vec<ShellMenuItemDto> {
+    if depth > 2 {
+        return Vec::new();
+    }
+    let count = unsafe { GetMenuItemCount(hmenu) };
+    if count <= 0 {
+        return Vec::new();
+    }
+    let limit = count.min(80) as u32;
+    let mut out = Vec::new();
+
+    for idx in 0..limit {
+        let mut text_buf = [0u16; 256];
+        let mut mii = MENUITEMINFOW {
+            cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_ID | MIIM_FTYPE | MIIM_STATE | MIIM_STRING | MIIM_SUBMENU | MIIM_BITMAP,
+            dwTypeData: PWSTR(text_buf.as_mut_ptr()),
+            cch: text_buf.len() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMenuItemInfoW(hmenu, idx, true, &mut mii) }.is_err() {
+            continue;
+        }
+        if (mii.fType.0 & MFT_SEPARATOR.0) != 0 {
+            if !out.is_empty() && !out.last().map(|x: &ShellMenuItemDto| x.is_separator).unwrap_or(false) {
+                out.push(ShellMenuItemDto {
+                    id: 0,
+                    label: String::new(),
+                    verb: String::new(),
+                    icon_data_url: None,
+                    is_separator: true,
+                    disabled: false,
+                    children: Vec::new(),
+                });
+            }
+            continue;
+        }
+
+        let len = text_buf.iter().position(|&c| c == 0).unwrap_or(0);
+        let raw_label = String::from_utf16_lossy(&text_buf[..len]);
+        let label = clean_menu_label(&raw_label);
+        if label.is_empty() {
+            continue;
+        }
+
+        let verb = unsafe { query_verb_string(ctx_menu, mii.wID) };
+        let disabled = (mii.fState.0 & MFS_DISABLED.0) != 0;
+        let icon_data_url = if (mii.hbmpItem.0 as usize) > 0x1000 {
+            hbitmap_to_rgba(mii.hbmpItem)
+                .and_then(|rgba| encode_rgba_png_data_url(rgba.width, rgba.height, &rgba.rgba))
+        } else {
+            None
+        };
+
+        let mut children = Vec::new();
+        if !mii.hSubMenu.is_invalid() && depth < 2 {
+            if let Some(c2) = cm2 {
+                let _ = unsafe {
+                    c2.HandleMenuMsg(
+                        WM_INITMENUPOPUP,
+                        WPARAM(mii.hSubMenu.0 as usize),
+                        LPARAM(idx as isize),
+                    )
+                };
+            }
+            children = unsafe { extract_hmenu_items(ctx_menu, cm2, mii.hSubMenu, depth + 1) };
+        }
+
+        out.push(ShellMenuItemDto {
+            id: mii.wID,
+            label,
+            verb,
+            icon_data_url,
+            is_separator: false,
+            disabled,
+            children,
+        });
+    }
+
+    while out.last().map(|x| x.is_separator).unwrap_or(false) {
+        out.pop();
+    }
+    out
+}
+
+unsafe fn build_shell_menu_on_sta(
+    hwnd_raw: isize,
+    paths: &[PathBuf],
+    is_background: bool,
+    session_id: u64,
+) -> Result<(ActiveShellMenu, ShellMenuSessionDto), String> {
+    if paths.is_empty() {
+        return Err("No target path provided".into());
+    }
+    let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+    let mut pidls_to_free: Vec<*mut ITEMIDLIST> = Vec::new();
+
+    let ctx_menu: IContextMenu = unsafe {
+        if is_background {
+            let wide = to_wide_null(&paths[0].to_string_lossy());
+            let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None)
+                .map_err(|e| format!("SHCreateItemFromParsingName failed: {e}"))?;
+            let folder: IShellFolder = item
+                .BindToHandler(None, &BHID_SFObject)
+                .map_err(|e| format!("BindToHandler IShellFolder failed: {e}"))?;
+            folder
+                .CreateViewObject(hwnd)
+                .map_err(|e| format!("CreateViewObject IContextMenu failed: {e}"))?
+        } else {
+            let first_wide = to_wide_null(&paths[0].to_string_lossy());
+            let first_item: IShellItem = SHCreateItemFromParsingName(PCWSTR(first_wide.as_ptr()), None)
+                .map_err(|e| format!("SHCreateItemFromParsingName failed: {e}"))?;
+            let first_pidl = SHGetIDListFromObject(&first_item)
+                .map_err(|e| format!("SHGetIDListFromObject failed: {e}"))?;
+            pidls_to_free.push(first_pidl);
+
+            let mut first_child: *mut ITEMIDLIST = std::ptr::null_mut();
+            let parent: IShellFolder = SHBindToParent(first_pidl, Some(&mut first_child))
+                .map_err(|e| format!("SHBindToParent failed: {e}"))?;
+
+            let mut child_ptrs: Vec<*const ITEMIDLIST> = vec![first_child as *const ITEMIDLIST];
+            let first_parent_dir = paths[0].parent().map(|p| p.to_path_buf());
+            for extra in paths.iter().skip(1).take(15) {
+                if extra.parent().map(|p| p.to_path_buf()) != first_parent_dir {
+                    continue;
+                }
+                let ew = to_wide_null(&extra.to_string_lossy());
+                if let Ok(ei) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(ew.as_ptr()), None) {
+                    if let Ok(epidl) = SHGetIDListFromObject(&ei) {
+                        pidls_to_free.push(epidl);
+                        let mut cpidl: *mut ITEMIDLIST = std::ptr::null_mut();
+                        if SHBindToParent::<IShellFolder>(epidl, Some(&mut cpidl)).is_ok() && !cpidl.is_null() {
+                            child_ptrs.push(cpidl as *const ITEMIDLIST);
+                        }
+                    }
+                }
+            }
+
+            let res = parent
+                .GetUIObjectOf(hwnd, &child_ptrs, None)
+                .map_err(|e| format!("GetUIObjectOf IContextMenu failed: {e}"));
+            for p in pidls_to_free.drain(..) {
+                CoTaskMemFree(Some(p as *const _));
+            }
+            res?
+        }
+    };
+
+    unsafe {
+        for p in pidls_to_free {
+            CoTaskMemFree(Some(p as *const _));
+        }
+    }
+
+    let hmenu = unsafe { CreatePopupMenu() }.map_err(|e| format!("CreatePopupMenu failed: {e}"))?;
+    let q_res = unsafe { ctx_menu.QueryContextMenu(hmenu, 0, 1, 0x7FFF, CMF_NORMAL | CMF_EXPLORE) };
+    if let Err(e) = q_res {
+        unsafe {
+            let _ = DestroyMenu(hmenu);
+        }
+        return Err(format!("QueryContextMenu failed: {e}"));
+    }
+
+    let cm2: Option<IContextMenu2> = ctx_menu.cast().ok();
+    let items = unsafe { extract_hmenu_items(&ctx_menu, cm2.as_ref(), hmenu, 0) };
+    let work_dir = if is_background {
+        paths[0].to_string_lossy().to_string()
+    } else {
+        paths[0]
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| paths[0].to_string_lossy().to_string())
+    };
+
+    let sess = ActiveShellMenu {
+        session_id,
+        ctx_menu,
+        hmenu,
+        hwnd,
+        work_dir,
+    };
+    let dto = ShellMenuSessionDto { session_id, items };
+    Ok((sess, dto))
+}
+
+unsafe fn invoke_session_cmd(sess: &ActiveShellMenu, cmd_id: u32) -> Result<(), String> {
+    if cmd_id == 0 || cmd_id > 0x7FFF {
+        return Err("Invalid shell menu command ID".into());
+    }
+    let cmd_offset = (cmd_id - 1) as usize;
+    let dir_wide = to_wide_null(&sess.work_dir);
+    let info = CMINVOKECOMMANDINFOEX {
+        cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+        fMask: SEE_MASK_UNICODE,
+        hwnd: sess.hwnd,
+        lpVerb: PCSTR(cmd_offset as *const u8),
+        lpVerbW: PCWSTR(cmd_offset as *const u16),
+        lpDirectoryW: PCWSTR(dir_wide.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe {
+        sess.ctx_menu
+            .InvokeCommand(&info as *const _ as *const _)
+            .map_err(|e| format!("InvokeCommand failed: {e}"))
+    }
+}
+
+pub fn query_shell_context_menu(
+    hwnd_raw: isize,
+    paths: &[PathBuf],
+    is_background: bool,
+) -> Result<ShellMenuSessionDto, String> {
+    let (reply_tx, reply_rx) = mpsc::channel();
+    shell_menu_worker()
+        .send(ShellMenuWorkerCmd::Query {
+            hwnd_raw,
+            paths: paths.to_vec(),
+            is_background,
+            reply: reply_tx,
+        })
+        .map_err(|e| e.to_string())?;
+    reply_rx.recv().map_err(|e| e.to_string())?
+}
+
+pub fn invoke_shell_menu_item(session_id: u64, cmd_id: u32) -> Result<(), String> {
+    let (reply_tx, reply_rx) = mpsc::channel();
+    shell_menu_worker()
+        .send(ShellMenuWorkerCmd::Invoke {
+            session_id,
+            cmd_id,
+            reply: reply_tx,
+        })
+        .map_err(|e| e.to_string())?;
+    reply_rx.recv().map_err(|e| e.to_string())?
+}
+
+pub fn close_shell_menu_session(session_id: u64) {
+    let _ = shell_menu_worker().send(ShellMenuWorkerCmd::Close { session_id });
 }

@@ -1,5 +1,38 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { shellThumbUrl } from '../types';
+
+const observerCallbacks = new WeakMap<Element, () => void>();
+let sharedObserver: IntersectionObserver | null = null;
+
+function observeThumbViewport(el: Element, onVisible: () => void): () => void {
+  if (typeof IntersectionObserver === 'undefined') {
+    onVisible();
+    return () => {};
+  }
+  if (!sharedObserver) {
+    sharedObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            const cb = observerCallbacks.get(entry.target);
+            if (cb) {
+              observerCallbacks.delete(entry.target);
+              sharedObserver?.unobserve(entry.target);
+              cb();
+            }
+          }
+        }
+      },
+      { rootMargin: '320px' }
+    );
+  }
+  observerCallbacks.set(el, onVisible);
+  sharedObserver.observe(el);
+  return () => {
+    observerCallbacks.delete(el);
+    sharedObserver?.unobserve(el);
+  };
+}
 
 export const WinFolderSvg: React.FC<{ size?: number }> = ({ size = 18 }) => (
   <svg width={size} height={size} viewBox="0 0 24 24" fill="none">
@@ -23,34 +56,79 @@ export const WinHomeSvg: React.FC<{ size?: number }> = ({ size = 16 }) => (
   </svg>
 );
 
+const PlaceholderFileSvg: React.FC<{ size: number; isDir: boolean }> = ({ size, isDir }) =>
+  isDir ? (
+    <WinFolderSvg size={size} />
+  ) : (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+      <path d="M6 2H14L19 7V20C19 21.1 18.1 22 17 22H6C4.9 22 4 21.1 4 20V4C4 2.9 4.9 2 6 2Z" fill="#E9ECF2" stroke="#9AA0AC" strokeWidth="1.2" />
+    </svg>
+  );
+
 export const ShellIcon: React.FC<{
   path: string;
   size: number;
   isDir: boolean;
   className?: string;
 }> = ({ path, size, isDir, className }) => {
+  const needsLazyThumb = size >= 40;
+  const hostRef = useRef<HTMLDivElement>(null);
+  const [inView, setInView] = useState(!needsLazyThumb);
+  const [loaded, setLoaded] = useState(false);
   const [failed, setFailed] = useState(false);
+
   useEffect(() => {
     setFailed(false);
-  }, [path]);
+    setLoaded(false);
+    setInView(!needsLazyThumb);
+  }, [path, needsLazyThumb]);
+
+  useEffect(() => {
+    if (!needsLazyThumb || inView || !hostRef.current) return;
+    return observeThumbViewport(hostRef.current, () => setInView(true));
+  }, [needsLazyThumb, inView, path]);
+
   if (failed || !path) {
-    return isDir ? <WinFolderSvg size={size} /> : (
-      <svg width={size} height={size} viewBox="0 0 24 24" fill="none">
-        <path d="M6 2H14L19 7V20C19 21.1 18.1 22 17 22H6C4.9 22 4 21.1 4 20V4C4 2.9 4.9 2 6 2Z" fill="#E9ECF2" stroke="#9AA0AC" strokeWidth="1.2" />
-      </svg>
-    );
+    return <PlaceholderFileSvg size={size} isDir={isDir} />;
   }
+
   const reqSize = size >= 40 ? 128 : 32;
   return (
-    <img
-      src={shellThumbUrl(path, reqSize, isDir)}
-      width={size}
-      height={size}
-      draggable={false}
-      alt=""
-      className={className}
-      style={{ objectFit: 'contain', display: 'block', flexShrink: 0 }}
-      onError={() => setFailed(true)}
-    />
+    <div
+      ref={hostRef}
+      style={{
+        position: 'relative',
+        width: size,
+        height: size,
+        flexShrink: 0,
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+      }}
+    >
+      {(!inView || !loaded) && <PlaceholderFileSvg size={size} isDir={isDir} />}
+      {inView && (
+        <img
+          src={shellThumbUrl(path, reqSize, isDir)}
+          width={size}
+          height={size}
+          loading="lazy"
+          decoding="async"
+          draggable={false}
+          alt=""
+          className={className}
+          onLoad={() => setLoaded(true)}
+          onError={() => setFailed(true)}
+          style={{
+            position: loaded ? 'relative' : 'absolute',
+            inset: 0,
+            objectFit: 'contain',
+            display: 'block',
+            opacity: loaded ? 1 : 0,
+            transition: 'opacity 110ms ease-out',
+          }}
+        />
+      )}
+    </div>
   );
 };

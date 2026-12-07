@@ -661,6 +661,21 @@ export function groupEntries(entries: FileEntry[], opt: GroupOption, tagLookup: 
   return Array.from(map.entries()).map(([title, items]) => ({ title, items }));
 }
 
+export interface ShellMenuItemDto {
+  id: number;
+  label: string;
+  verb: string;
+  iconDataUrl: string | null;
+  isSeparator: boolean;
+  disabled: boolean;
+  children: ShellMenuItemDto[];
+}
+
+export interface ShellMenuSessionDto {
+  sessionId: number;
+  items: ShellMenuItemDto[];
+}
+
 export const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'bmp', 'webp', 'ico', 'tiff', 'tif', 'tga']);
 export const ARCHIVE_EXTS = new Set(['zip', '7z', 'tar', 'gz', 'tgz', 'xz', 'bz2', 'rar', 'iso']);
 export function isImageExt(ext: string) { return IMAGE_EXTS.has(ext.toLowerCase()); }

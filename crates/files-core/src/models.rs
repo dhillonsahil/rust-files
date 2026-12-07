@@ -759,6 +759,82 @@ pub fn is_pdf_extension(ext: &str) -> bool {
     ext.eq_ignore_ascii_case("pdf")
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellMenuItemDto {
+    pub id: u32,
+    pub label: String,
+    pub verb: String,
+    pub icon_data_url: Option<String>,
+    pub is_separator: bool,
+    pub disabled: bool,
+    pub children: Vec<ShellMenuItemDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellMenuSessionDto {
+    pub session_id: u64,
+    pub items: Vec<ShellMenuItemDto>,
+}
+
+/// Fast pure-Rust RGBA -> PNG data URL helper for small shell icons.
+pub fn encode_rgba_png_data_url(w: u32, h: u32, rgba: &[u8]) -> Option<String> {
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    if w == 0 || h == 0 || rgba.len() != (w as usize) * (h as usize) * 4 {
+        return None;
+    }
+
+    let stride = (w as usize) * 4;
+    let mut raw = Vec::with_capacity((stride + 1) * (h as usize));
+    for y in 0..(h as usize) {
+        raw.push(0); // filter type 0 (None)
+        raw.extend_from_slice(&rgba[y * stride..(y + 1) * stride]);
+    }
+    let mut z = ZlibEncoder::new(Vec::new(), Compression::fast());
+    z.write_all(&raw).ok()?;
+    let idat = z.finish().ok()?;
+
+    let mut png = Vec::with_capacity(64 + idat.len());
+    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+
+    let write_chunk = |out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]| {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(data);
+        let mut crc_buf = Vec::with_capacity(4 + data.len());
+        crc_buf.extend_from_slice(tag);
+        crc_buf.extend_from_slice(data);
+        out.extend_from_slice(&crc32fast::hash(&crc_buf).to_be_bytes());
+    };
+
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&w.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&h.to_be_bytes());
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 6; // RGBA
+    write_chunk(&mut png, b"IHDR", &ihdr);
+    write_chunk(&mut png, b"IDAT", &idat);
+    write_chunk(&mut png, b"IEND", &[]);
+
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut b64 = String::with_capacity(((png.len() + 2) / 3) * 4);
+    for chunk in png.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = *chunk.get(1).unwrap_or(&0) as usize;
+        let b2 = *chunk.get(2).unwrap_or(&0) as usize;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        b64.push(B64[(n >> 18) & 63] as char);
+        b64.push(B64[(n >> 12) & 63] as char);
+        b64.push(if chunk.len() > 1 { B64[(n >> 6) & 63] as char } else { '=' });
+        b64.push(if chunk.len() > 2 { B64[n & 63] as char } else { '=' });
+    }
+    Some(format!("data:image/png;base64,{b64}"))
+}
+
 pub fn is_text_or_code_extension(ext: &str) -> bool {
     matches!(
         ext.to_ascii_lowercase().as_str(),

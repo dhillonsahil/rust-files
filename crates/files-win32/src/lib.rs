@@ -76,6 +76,15 @@ mod tests {
         assert_eq!(dirs, 1);
         assert_eq!(bytes, 800);
 
+        let file_menu = query_shell_context_menu(0, std::slice::from_ref(&target_file), false).unwrap();
+        assert!(!file_menu.items.is_empty());
+        assert!(file_menu.session_id > 0);
+        close_shell_menu_session(file_menu.session_id);
+
+        let bg_menu = query_shell_context_menu(0, std::slice::from_ref(&tmp), true).unwrap();
+        assert!(!bg_menu.items.is_empty());
+        close_shell_menu_session(bg_menu.session_id);
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
